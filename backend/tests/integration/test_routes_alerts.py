@@ -678,6 +678,49 @@ async def test_an_override_for_an_unknown_rule_or_host_is_not_found(
     assert unknown_host.json()["error"]["details"] == {"host_id": UNKNOWN_HOST_ID}
 
 
+async def test_an_override_for_a_malformed_host_id_is_422_invalid_host_id(
+    client: httpx.AsyncClient,
+    database: _Database,
+    admin_headers: dict[str, str],
+) -> None:
+    """A ``host_id`` that is not a 26-character uppercase ULID is ``422 invalid_host_id``.
+
+    The gate runs before the rule is loaded (plan 0.7.2), so a malformed override host id
+    answers the same fixed message a malformed ``host_ids`` query entry gives whatever rule
+    id sits in the path: it echoes nothing and stores no override row.
+    """
+    rule = await _create_rule(client, admin_headers)
+    malformed = "not-an-ulid"
+
+    for rule_id, body in ((rule["id"], {"threshold": 70}), (999999, {})):
+        response = await client.request(
+            "PUT",
+            f"/api/v1/alert-rules/{rule_id}/overrides/{malformed}",
+            headers=admin_headers,
+            json=body,
+        )
+        assert response.status_code == 422
+        assert response.json() == {
+            "error": {
+                "code": "invalid_host_id",
+                "message": "host_id must be a 26-character uppercase ULID",
+                "details": {},
+            }
+        }
+        assert malformed not in response.text
+
+    stored = (
+        (
+            await database.session.execute(
+                sa.select(AlertRuleOverride).execution_options(populate_existing=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert list(stored) == []
+
+
 # ------------------------------------------------------------------------------- roles
 
 

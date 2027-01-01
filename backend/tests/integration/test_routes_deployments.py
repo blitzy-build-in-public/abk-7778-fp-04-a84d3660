@@ -542,6 +542,33 @@ async def test_a_deploy_naming_an_unknown_host_is_not_found(
     assert response.json()["error"]["details"] == {"host_id": unknown}
 
 
+async def test_a_malformed_host_id_on_the_target_list_is_422_invalid_host_id(
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+) -> None:
+    """A path id that is not a 26-character uppercase ULID is ``422 invalid_host_id``.
+
+    The target list is a host-scoped read, so its path id passes the same gate every host
+    route uses (plan 0.7.2): one fixed message, no echo of the rejected text, and the same
+    answer a malformed ``host_ids`` selection gives.
+    """
+    malformed = "not-an-ulid"
+
+    response = await client.get(
+        f"/api/v1/hosts/{malformed}/deployment-targets", headers=viewer_headers
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": {
+            "code": "invalid_host_id",
+            "message": "host_id must be a 26-character uppercase ULID",
+            "details": {},
+        }
+    }
+    assert malformed not in response.text
+
+
 @pytest.mark.parametrize("target_id", [0, 1 << 63, 2**64])
 async def test_a_deploy_target_id_outside_the_signed_64_bit_range_is_refused_422(
     client: httpx.AsyncClient,

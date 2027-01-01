@@ -588,12 +588,18 @@ async def test_healthz_reports_a_failed_influx_bootstrap_as_degraded_storage(
     assert "unauthorized" not in response.text
 
 
-async def test_healthz_reports_the_connected_agent_channels_and_the_bundle(
+async def test_healthz_reports_agent_channels_without_the_connected_count_and_the_bundle(
     monkeypatch: pytest.MonkeyPatch,
     influx: _FakeInfluxStore,
     idle_scheduler: Scheduler,
     bundle: Path,
 ) -> None:
+    """The probe reports the channel component's verdict and withholds its count.
+
+    ``/healthz`` needs no sign-in, so the number of live agent control channels stays off
+    it; the authenticated ``GET /api/v1/system/health`` is where the count is published.
+    """
+
     async def reachable() -> bool:
         return True
 
@@ -606,7 +612,8 @@ async def test_healthz_reports_the_connected_agent_channels_and_the_bundle(
 
     body = response.json()
     assert response.status_code == 200
-    assert body["agent_channels"] == {"ok": True, "detail": "3 connected"}
+    assert body["agent_channels"] == {"ok": True, "detail": None}
+    assert "connected" not in response.text
     assert body["static_bundle"] == {"ok": True, "detail": None}
 
 

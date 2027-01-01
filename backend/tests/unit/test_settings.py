@@ -463,6 +463,13 @@ def test_install_log_redaction_is_idempotent() -> None:
     handler = logging.StreamHandler(io.StringIO())
     previous_factory = logging.getLogRecordFactory()
     previous_logger_filters = list(logger.filters)
+    # The install holds every uvicorn logger at its INFO floor, so the levels it may
+    # raise are put back as the filters and the factory are.
+    server_loggers = [
+        logging.getLogger(name)
+        for name in ("uvicorn", "uvicorn.error", "uvicorn.access", "uvicorn.asgi")
+    ]
+    previous_levels = [entry.level for entry in server_loggers]
     logger.addHandler(handler)
     try:
         install_log_redaction()
@@ -480,6 +487,8 @@ def test_install_log_redaction_is_idempotent() -> None:
     finally:
         logger.removeHandler(handler)
         logger.filters = previous_logger_filters
+        for entry, previous in zip(server_loggers, previous_levels, strict=True):
+            entry.setLevel(previous)
         logging.setLogRecordFactory(previous_factory)
 
 

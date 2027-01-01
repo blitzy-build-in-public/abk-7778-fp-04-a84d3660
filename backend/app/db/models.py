@@ -1037,6 +1037,14 @@ class LogEntry(Base):
             sa.desc(sa.column("ts")),
             sa.desc(sa.column("id")),
         ),
+        # The level-filtered search: an equality on level leads and the same ts DESC, id DESC
+        # order follows, so the page reads only matching rows instead of scanning the day.
+        sa.Index(
+            "ix_log_entries_level_ts_id",
+            "level",
+            sa.desc(sa.column("ts")),
+            sa.desc(sa.column("id")),
+        ),
         {"postgresql_partition_by": "RANGE (ts)"},
     )
 

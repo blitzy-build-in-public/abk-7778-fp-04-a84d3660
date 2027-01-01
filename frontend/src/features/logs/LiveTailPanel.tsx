@@ -29,14 +29,20 @@
  *   and never reconnects; `1001`, `1006`, `1011`, `1012`, `1000` and any other
  *   code schedule a reconnect from `TAIL_RECONNECT_DELAYS_MS` (last step
  *   repeating, ±20 % jitter) with a fresh ticket per attempt.
+ * - A stopped stream is still shown. The page's Stop control flips the optional
+ *   `running` prop to `false` instead of unmounting the panel: the connection
+ *   effect opens nothing (no ticket, no socket), the buffered lines stay in
+ *   `LogViewer` with `follow` off, and an empty `StateMessage` summarises how
+ *   many lines were kept. With the prop absent or `true` the panel behaves
+ *   exactly as a live tail.
  *
  * Accessibility: the one `role="status" aria-live="polite"` region on this
  * surface announces connection state changes only — minting, connecting, live,
- * paused, reconnecting with the close code, stopped with the reason. The log
- * lines themselves are deliberately not announced: `LogViewer` sets
- * `aria-live="off"` on its scroll region because a 500 ms batch would flood a
- * screen reader. Two live regions for two different facts, neither carrying the
- * other's traffic.
+ * paused, reconnecting with the close code, stopped with the reason, and the
+ * page's own stop as `Stopped`. The log lines themselves are deliberately not
+ * announced: `LogViewer` sets `aria-live="off"` on its scroll region because a
+ * 500 ms batch would flood a screen reader. Two live regions for two different
+ * facts, neither carrying the other's traffic.
  *
  * Determinism (AAP 0.14.2): the pure parts — the end-reason normaliser, the
  * frame decoder, the buffer append/drop reduction, the reconnect and stop
@@ -76,8 +82,19 @@ export const MAX_TAIL_LINES = 2000;
  */
 export const TAIL_RECONNECT_DELAYS_MS: readonly number[] = [1000, 2000, 4000, 8000, 15000, 30000];
 
-/** Connection state of the tail (AAP 0.4.5). `paused` is the operator's own pause. */
-export type TailStatus = 'minting' | 'connecting' | 'open' | 'paused' | 'reconnecting' | 'closed';
+/**
+ * Connection state of the tail (AAP 0.4.5). `paused` is the operator's own
+ * pause; `stopped` is the page's own Stop, derived from `running` rather than
+ * held in state so a stopped panel needs no state write to show it.
+ */
+export type TailStatus =
+  | 'minting'
+  | 'connecting'
+  | 'open'
+  | 'paused'
+  | 'reconnecting'
+  | 'closed'
+  | 'stopped';
 
 /**
  * Why the tail came to rest. `null` means no stream reason applies — the ticket
@@ -100,6 +117,14 @@ export interface LiveTailPanelProps {
   sourceId: string;
   /** Display only — the label this panel shows; the socket is keyed by ids. */
   sourceName?: string;
+  /**
+   * Whether the stream is live. Defaults to `true`, which is the panel a host's
+   * Logs tab mounts. `false` is the page's Stop: no ticket is minted and no
+   * socket opened, the status line reads `Stopped`, Pause is disabled, the
+   * buffered lines stay readable without following, and a summary states how
+   * many lines were kept.
+   */
+  running?: boolean;
 }
 
 /* ============================================================================
@@ -480,6 +505,16 @@ export function tailStopMessage(stop: TailStop): string {
 }
 
 /**
+ * The sentence the page's Stop leaves behind: how many lines the panel kept.
+ * The count is the buffer's line count, whole and non-negative; one line reads
+ * in the singular and zero or more in the plural.
+ */
+export function tailStoppedSummary(count: number): string {
+  const buffered = Number.isFinite(count) && count > 0 ? Math.trunc(count) : 0;
+  return `Live tail stopped — ${String(buffered)} ${buffered === 1 ? 'line' : 'lines'} buffered.`;
+}
+
+/**
  * The `role="status"` sentence for a stopped stream: the close code and the
  * reason the browser supplied, or the stop reason when the stream ended without
  * a code.
@@ -528,6 +563,8 @@ export function tailStatusText(
       return notice === null ? 'Reconnecting…' : reconnectNoticeText(notice);
     case 'closed':
       return stop === null ? 'Closed' : tailStopStatusText(stop);
+    case 'stopped':
+      return 'Stopped';
   }
 }
 
@@ -674,7 +711,12 @@ export function LiveTailPanel(props: LiveTailPanelProps): ReactElement {
  * The gate's child: settles the source id before any hook runs, so a value that
  * names no source opens nothing and asks the control plane for nothing.
  */
-function TailStream({ hostId, sourceId, sourceName }: LiveTailPanelProps): ReactElement {
+function TailStream({
+  hostId,
+  sourceId,
+  sourceName,
+  running = true,
+}: LiveTailPanelProps): ReactElement {
   const sourceIdNumber = parseSourceId(sourceId);
   if (sourceIdNumber === null) {
     return (
@@ -686,13 +728,15 @@ function TailStream({ hostId, sourceId, sourceName }: LiveTailPanelProps): React
   }
   // Keyed by the pair the stream is scoped to: a different source mounts a
   // fresh socket owner, so it can never inherit the previous source's buffered
-  // lines, stop reason or pause state (AAP 0.4.5).
+  // lines, stop reason or pause state (AAP 0.4.5). A running flag that flips
+  // keeps the owner mounted, so the buffer survives the stop.
   return (
     <TailSocket
       key={`${hostId}:${String(sourceIdNumber)}`}
       hostId={hostId}
       sourceId={sourceIdNumber}
       sourceName={sourceName}
+      running={running}
     />
   );
 }
@@ -705,6 +749,8 @@ interface TailSocketProps {
   readonly hostId: string;
   readonly sourceId: number;
   readonly sourceName?: string;
+  /** Whether the stream should connect; a flip to `false` closes it, keeping the buffer. */
+  readonly running: boolean;
 }
 
 /**
@@ -712,7 +758,7 @@ interface TailSocketProps {
  * buffer, sends `pause`/`resume` and turns every way the stream can end into a
  * visible state.
  */
-function TailSocket({ hostId, sourceId, sourceName }: TailSocketProps): ReactElement {
+function TailSocket({ hostId, sourceId, sourceName, running }: TailSocketProps): ReactElement {
   const [phase, setPhase] = useState<ConnectionPhase>('minting');
   const [paused, setPaused] = useState(false);
   const [buffer, setBuffer] = useState<TailBuffer>(EMPTY_TAIL_BUFFER);
@@ -739,6 +785,12 @@ function TailSocket({ hostId, sourceId, sourceName }: TailSocketProps): ReactEle
    */
   useEffect(() => {
     endedRef.current = false;
+    if (!running) {
+      // Stopped: no ticket is minted and no socket is created. Flipping to
+      // `false` ran the previous run's cleanup, which closed its socket and
+      // cleared its retry timer; the buffer stays for the stopped summary.
+      return;
+    }
     let closing = false;
     let socket: WebSocket | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -828,6 +880,9 @@ function TailSocket({ hostId, sourceId, sourceName }: TailSocketProps): ReactEle
             }
             retryCount = 0;
             setNotice(null);
+            // A restart from the page's Stop may begin from a terminal stop
+            // reason left on screen; an open socket means the stream is live.
+            setStop(null);
             setPhase('open');
             if (pausedRef.current && ws.readyState === WebSocket.OPEN) {
               // A new socket is unpaused on the server; the operator's pause is
@@ -917,7 +972,7 @@ function TailSocket({ hostId, sourceId, sourceName }: TailSocketProps): ReactEle
       closeSocket();
       setNotice(null);
     };
-  }, [generation, hostId, sourceId]);
+  }, [generation, hostId, sourceId, running]);
 
   /** Pause or resume the pushed stream; the socket starts unpaused, so this is the only switch. */
   const togglePause = useCallback((): void => {
@@ -939,15 +994,20 @@ function TailSocket({ hostId, sourceId, sourceName }: TailSocketProps): ReactEle
     setGeneration((value) => value + 1);
   }, []);
 
-  const status: TailStatus = paused && phase === 'open' ? 'paused' : phase;
-  const socketOpen = phase === 'open';
+  // The page's Stop is derived here rather than written into the phase state:
+  // the effect body stays free of setState, and a stopped panel can never read
+  // as paused or live.
+  const status: TailStatus = !running ? 'stopped' : paused && phase === 'open' ? 'paused' : phase;
+  const socketOpen = running && phase === 'open';
   const rows = toTailRows(buffer);
   const label =
     sourceName !== undefined && sourceName.trim() !== ''
       ? sourceName.trim()
       : `source ${String(sourceId)}`;
+  // Stopped always keeps the viewer mounted so the lines that arrived stay on
+  // screen; otherwise the viewer waits until there is a buffer to show.
   const showViewer =
-    stop === null || buffer.lines.length > 0 || buffer.dropped > 0;
+    !running || stop === null || buffer.lines.length > 0 || buffer.dropped > 0;
 
   return (
     <section aria-label={`Live tail for ${label}`} style={styles.root}>
@@ -967,7 +1027,9 @@ function TailSocket({ hostId, sourceId, sourceName }: TailSocketProps): ReactEle
           {`${String(buffer.lines.length)} lines buffered (cap ${String(MAX_TAIL_LINES)})`}
         </span>
       </div>
-      {stop === null ? null : (
+      {!running ? (
+        <StateMessage kind="empty" message={tailStoppedSummary(buffer.lines.length)} />
+      ) : stop === null ? null : (
         <StateMessage
           kind={stop.reason === null ? 'error' : 'empty'}
           message={tailStopMessage(stop)}
@@ -975,7 +1037,7 @@ function TailSocket({ hostId, sourceId, sourceName }: TailSocketProps): ReactEle
         />
       )}
       {/* Not wrapped in a Card: LogViewer renders its own (AAP 0.6.2). */}
-      {showViewer ? <LogViewer lines={rows} follow={!paused} /> : null}
+      {showViewer ? <LogViewer lines={rows} follow={running && !paused} /> : null}
     </section>
   );
 }

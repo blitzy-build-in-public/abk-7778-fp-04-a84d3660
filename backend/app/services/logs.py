@@ -91,8 +91,10 @@ from app.settings import get_settings
 
 __all__ = [
     "LEVELS",
+    "MAX_LIMIT",
     "MAX_MESSAGE_BYTES",
     "MAX_PAGE_MESSAGE_BYTES",
+    "MIN_LIMIT",
     "PartitionGap",
     "drop_expired",
     "ensure_partition",
@@ -235,7 +237,7 @@ _LEADING_INSTANT_RE: Final[re.Pattern[str]] = re.compile(
 MAX_MESSAGE_BYTES: Final[int] = 65_536
 
 # The most message text one page of :func:`search` may carry, in UTF-8 bytes.
-# A line is capped at `MAX_MESSAGE_BYTES` and a page at `_MAX_LIMIT` rows, so
+# A line is capped at `MAX_MESSAGE_BYTES` and a page at `MAX_LIMIT` rows, so
 # without this ceiling a legal page could return 500 x 64 KiB — about 32 MB of
 # message text in one JSON body. An ordinary line of a few hundred bytes never
 # reaches it, so a 500-row page of them is unchanged; a page of near-cap lines
@@ -248,10 +250,14 @@ MAX_PAGE_MESSAGE_BYTES: Final[int] = 4 * 1024 * 1024
 # line was cut rather than wondering where the sentence went.
 _TRUNCATION_MARKER: Final[str] = "…[truncated]"
 
-# Page bounds of :func:`search`. The ceiling is the API's (plan 0.7.3): a larger
-# page would let one request pull a whole day of one host's logs.
-_MIN_LIMIT: Final[int] = 1
-_MAX_LIMIT: Final[int] = 500
+# Page bounds of :func:`search`, published so the route declares the same window on
+# its `limit` query parameter: an out-of-range page size is then a 422 naming the
+# parameter instead of a silently resized page. The ceiling is the API's (plan
+# 0.7.3): a larger page would let one request pull a whole day of one host's logs.
+# :func:`search` keeps clamping to this window as its own defensive bound, because a
+# direct caller does not pass through the route's validation.
+MIN_LIMIT: Final[int] = 1
+MAX_LIMIT: Final[int] = 500
 
 # Rule statements rather than formatted values: a rejected value can itself
 # carry something secret-shaped, and these messages reach both the response and
@@ -1183,7 +1189,11 @@ async def search(
     Rows are ordered ``ts DESC, id DESC`` — newest first, with the identity
     breaking ties inside one instant, which makes the order total so a page
     boundary falls between two rows and never inside a group of equal
-    timestamps. ``limit`` is clamped to 1-500 (plan 0.7.3).
+    timestamps. ``limit`` is the page size, and this function clamps it to
+    :data:`MIN_LIMIT`-:data:`MAX_LIMIT` (1-500, plan 0.7.3) as its own defensive bound:
+    ``GET /api/v1/logs`` declares that same window on the query parameter and refuses an
+    out-of-range value with a 422 naming ``limit``, so the clamp here only bounds a direct
+    caller that never passed through the route's validation.
 
     A page is bounded in rows and in message bytes. ``limit`` names the rows the
     database may return, and the page keeps the longest in-order prefix of them
@@ -1218,7 +1228,7 @@ async def search(
     renders — with the source id as its name — because the table has no foreign
     key on purpose (plan 0.7.2).
     """
-    page_size = max(_MIN_LIMIT, min(_MAX_LIMIT, int(limit)))
+    page_size = max(MIN_LIMIT, min(MAX_LIMIT, int(limit)))
     statement = (
         select(
             LogEntry.id,

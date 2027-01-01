@@ -43,10 +43,17 @@ check and the filtered history read.
 
 What the response carries
 -------------------------
-``status`` and ``last_check`` come from the service's latest health event. A service the
-agent has discovered but never probed has no event: it reads ``status: "unknown"`` — the
+``status`` comes from the service's latest health event. A service the agent has
+discovered but never probed has no event: it reads ``status: "unknown"`` — the
 vocabulary's own spelling for "seen in the inventory, not yet probed", and the default
 ``app.schemas.services.ServiceRead`` declares — with ``last_check: null``.
+
+``last_check`` is when discovery last evaluated the service: the backend receipt time of
+the host's latest accepted report (``hosts.last_report_at``), which the list read joins in
+beside the host name, because every accepted report re-evaluates every service the host
+has. Health events are written only on a status change, so the latest event's
+``created_at`` stays at the discovery time for a service that stays healthy and would age
+without bound; it is the fallback for a row whose host carries no report yet.
 
 ``unit`` is ``None`` on a host without systemd (plan 0.10.1) and is serialised as
 ``null``, never as an empty string: the ``services`` uniqueness contract rests on

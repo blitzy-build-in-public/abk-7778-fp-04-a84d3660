@@ -12,19 +12,37 @@
  * Most of this file exists for the keyboard and focus contract plan 0.6.5
  * requires:
  *
- * - The dialog is `role="dialog"` with `aria-modal="true"`, named by its title
- *   heading through `aria-labelledby`, and described by an element inside it
- *   through `aria-describedby` where one is supplied.
+ * - The dialog role sits on the dialog panel — the 576 px surface, not the
+ *   full-viewport overlay that centres it: `role="dialog"` with
+ *   `aria-modal="true"`, named by its title heading through `aria-labelledby`,
+ *   and described by an element inside it through `aria-describedby` where one
+ *   is supplied. The overlay carries no role of its own and the scrim stays
+ *   `aria-hidden`.
+ * - While a dialog is open, every other direct child of `document.body` that
+ *   does not contain its overlay — the application root, and the overlay of a
+ *   dialog stacked beneath it — is marked `inert` and `aria-hidden="true"`, so
+ *   nothing behind the scrim can be focused, clicked or reached by a screen
+ *   reader, and the body's inline `overflow` is locked to `hidden`, so the page
+ *   behind the scrim cannot scroll. What each element carried is saved before
+ *   it is changed and put back exactly when the dialog closes, which is what
+ *   lets dialogs stack: an inner dialog inerts the outer dialog's overlay, and
+ *   closing it hands the outer dialog its interactivity back while the page
+ *   itself stays inert under the outer dialog.
  * - Opening remembers `document.activeElement` and moves focus to the first
- *   focusable descendant, or to the dialog container itself when the dialog
- *   holds none; closing restores focus to the opener if that element is still
+ *   focusable descendant, or to the dialog panel itself when the dialog holds
+ *   none, with `preventScroll`. The panel is its own scroll container, so its
+ *   `scrollTop` is reset right after focus lands: the dialog opens at its top
+ *   with its title and the first field's label in view, instead of scrolled
+ *   past them. Closing restores focus to the opener if that element is still
  *   in the document.
  * - A capture-phase `keydown` listener on `document`, installed while the
  *   dialog is open, traps Tab and Shift-Tab inside the dialog and dismisses on
  *   Escape. Capture means this dialog sees Escape before a parent dialog's or
  *   the router's handler does, and the handler stops propagation so nothing
- *   else reacts to the same key press. The listener is removed with the
- *   effect's cleanup, so a closed or unmounted dialog leaves nothing behind.
+ *   else reacts to the same key press. A dialog stacked beneath another one
+ *   ignores both keys so the dialog on top owns them, and the listener is
+ *   removed with the effect's cleanup, so a closed or unmounted dialog leaves
+ *   nothing behind.
  * - The global `*:focus-visible` ring in `styles/tokens.css` is the focus
  *   indicator inside the dialog too: this file sets no `outline` at all.
  *
@@ -66,14 +84,137 @@ function isFocusTarget(value: Element | null): value is FocusTarget {
   return value instanceof HTMLElement || value instanceof SVGElement;
 }
 
-/** Moves focus into the dialog: the first focusable descendant, else the container. */
+/**
+ * Moves focus into the dialog: the first focusable descendant, else the panel
+ * itself. Focus is asked for with `preventScroll` because the panel is its own
+ * scroll container — the browser would otherwise scroll the panel far enough to
+ * bring the focused control to its top, carrying the dialog's title and the
+ * control's own label out of view — and the panel's scroll offset is then reset
+ * so the dialog always opens at its top.
+ */
 function focusIntoDialog(dialog: HTMLElement): void {
   const first = getFocusableElements(dialog)[0];
-  if (first !== undefined) {
-    first.focus();
+  (first ?? dialog).focus({ preventScroll: true });
+  dialog.scrollTop = 0;
+}
+
+/* ============================================================================
+ * Background inertness and scroll lock
+ * ========================================================================== */
+
+/** What one direct child of `document.body` carried before the open dialog hid it. */
+interface SavedBackgroundState {
+  readonly ariaHidden: string | null;
+  readonly inert: string | null;
+}
+
+/**
+ * The open dialog overlays, oldest first. The last entry is the dialog the
+ * operator is working in: its overlay is the one child of `document.body` left
+ * reachable, while the application root and the overlay of every dialog stacked
+ * beneath it are marked `inert` and `aria-hidden="true"`.
+ */
+const overlayStack: HTMLElement[] = [];
+
+/** Prior attributes of every element the stack has hidden, restored verbatim on close. */
+const savedBackground = new Map<Element, SavedBackgroundState>();
+
+/** The body's inline `overflow` from before the first dialog locked scroll, `null` while unlocked. */
+let savedBodyOverflow: string | null = null;
+
+/**
+ * Hides one body child from pointer, keyboard and assistive technology,
+ * remembering the attribute values it carried so they can be put back verbatim.
+ */
+function hideInBackground(element: Element): void {
+  if (!savedBackground.has(element)) {
+    savedBackground.set(element, {
+      ariaHidden: element.getAttribute('aria-hidden'),
+      inert: element.getAttribute('inert'),
+    });
+  }
+  element.setAttribute('aria-hidden', 'true');
+  element.setAttribute('inert', '');
+}
+
+/** Puts one hidden body child back: removes an attribute that was absent, restores one that was there. */
+function restoreBackground(element: Element): void {
+  const saved = savedBackground.get(element);
+  if (saved === undefined) {
     return;
   }
-  dialog.focus();
+  savedBackground.delete(element);
+  if (saved.ariaHidden === null) {
+    element.removeAttribute('aria-hidden');
+  } else {
+    element.setAttribute('aria-hidden', saved.ariaHidden);
+  }
+  if (saved.inert === null) {
+    element.removeAttribute('inert');
+  } else {
+    element.setAttribute('inert', saved.inert);
+  }
+}
+
+/**
+ * Brings `document.body` in line with the dialog stack. With a dialog open, the
+ * topmost overlay is the only reachable child of the body and the body does not
+ * scroll; with the stack empty, every attribute the stack changed is put back
+ * and the inline overflow is restored. Reconciling against the whole stack —
+ * rather than each dialog restoring what it found — is what makes an arbitrary
+ * close order safe: two dialogs unmounting together leave nothing behind.
+ */
+function syncDialogBackground(): void {
+  const top = overlayStack[overlayStack.length - 1] ?? null;
+  const hidden = new Set<Element>();
+  if (top !== null) {
+    for (const child of Array.from(document.body.children)) {
+      if (!child.contains(top)) {
+        hidden.add(child);
+      }
+    }
+  }
+  for (const element of Array.from(savedBackground.keys())) {
+    if (!hidden.has(element)) {
+      restoreBackground(element);
+    }
+  }
+  for (const element of hidden) {
+    hideInBackground(element);
+  }
+  if (top === null) {
+    if (savedBodyOverflow !== null) {
+      document.body.style.overflow = savedBodyOverflow;
+      savedBodyOverflow = null;
+    }
+    return;
+  }
+  if (savedBodyOverflow === null) {
+    savedBodyOverflow = document.body.style.overflow;
+  }
+  document.body.style.overflow = 'hidden';
+}
+
+/** Registers a dialog overlay as the top of the stack and updates the document to match. */
+function openOverlay(overlay: HTMLElement): void {
+  if (!overlayStack.includes(overlay)) {
+    overlayStack.push(overlay);
+  }
+  syncDialogBackground();
+}
+
+/** Removes a dialog overlay from the stack and updates the document to match. */
+function closeOverlay(overlay: HTMLElement): void {
+  const index = overlayStack.lastIndexOf(overlay);
+  if (index !== -1) {
+    overlayStack.splice(index, 1);
+  }
+  syncDialogBackground();
+}
+
+/** True while `overlay` is the dialog the operator is working in — the top of the stack. */
+function isTopOverlay(overlay: HTMLElement): boolean {
+  return overlayStack[overlayStack.length - 1] === overlay;
 }
 
 /* ============================================================================
@@ -82,10 +223,12 @@ function focusIntoDialog(dialog: HTMLElement): void {
 
 const styles = {
   /**
-   * The overlay: a fixed, full-viewport flex box that centres the surface and
-   * carries the dialog role. `padding` keeps a tall dialog off the viewport
-   * edges; `colors.bg` itself lives on the scrim layer below rather than here
-   * so the surface above it is not dimmed with it.
+   * The overlay: a fixed, full-viewport flex box that centres the surface.
+   * `padding` keeps a tall dialog off the viewport edges; `colors.bg` itself
+   * lives on the scrim layer below rather than here so the surface above it is
+   * not dimmed with it. It carries no role of its own: the dialog role sits on
+   * the panel below, so assistive technology announces the dialog rather than
+   * the full viewport.
    */
   root: {
     position: 'fixed',
@@ -110,11 +253,12 @@ const styles = {
     opacity: 0.75,
   },
   /**
-   * The dialog surface. `position: relative` is what places it above the
-   * absolutely positioned scrim sibling; `maxInlineSize` is nine spacing steps
-   * of `spacePx` arithmetic rather than a bare length, so the width stays tied
-   * to the token scale. `overflowY` lets a long body scroll inside the dialog
-   * instead of overflowing the viewport.
+   * The dialog panel — the element that carries `role="dialog"`. `position:
+   * relative` is what places it above the absolutely positioned scrim sibling;
+   * `maxInlineSize` is nine spacing steps of `spacePx` arithmetic rather than a
+   * bare length, so the width stays tied to the token scale. `overflowY` lets a
+   * long body scroll inside the dialog instead of overflowing the viewport,
+   * which is also why the panel's scroll offset is reset on open.
    */
   surface: {
     position: 'relative',
@@ -221,7 +365,7 @@ export function Modal({
   dismissOnScrimClick = true,
 }: ModalProps): ReactElement | null {
   const titleId = useId();
-  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const overlayRef = useRef<HTMLDivElement | null>(null);
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const openerRef = useRef<FocusTarget | null>(null);
 
@@ -241,16 +385,26 @@ export function Modal({
     if (!open) {
       return undefined;
     }
-    const dialog = dialogRef.current;
-    if (dialog === null) {
+    const overlay = overlayRef.current;
+    const surface = surfaceRef.current;
+    if (overlay === null || surface === null) {
       return undefined;
     }
 
     const active = document.activeElement;
     openerRef.current = isFocusTarget(active) ? active : null;
-    focusIntoDialog(dialog);
+    // The page is made inert before focus moves: an opener inside an inert
+    // subtree cannot hold focus, so the dialog claims it straight afterwards.
+    openOverlay(overlay);
+    focusIntoDialog(surface);
 
     const handleKeyDown = (event: KeyboardEvent): void => {
+      // A dialog stacked beneath another one owns neither Escape nor Tab: the
+      // dialog on top handles the key, and a lower dialog that reacted too
+      // would close itself or drag focus out of the dialog above it.
+      if (!isTopOverlay(overlay)) {
+        return;
+      }
       if (event.key === 'Escape') {
         // Stopped in the capture phase so a parent dialog or a router key
         // handler never reacts to a dismissal this dialog owns.
@@ -263,19 +417,19 @@ export function Modal({
         return;
       }
 
-      const focusables = getFocusableElements(dialog);
+      const focusables = getFocusableElements(surface);
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
       if (first === undefined || last === undefined) {
         // Nothing to tab to — every control is disabled while an action is
-        // pending — so Tab is swallowed and focus stays on the container.
+        // pending — so Tab is swallowed and focus stays on the panel.
         event.preventDefault();
-        dialog.focus();
+        surface.focus();
         return;
       }
 
       const focused = document.activeElement;
-      const insideDialog = focused !== null && focused !== dialog && dialog.contains(focused);
+      const insideDialog = focused !== null && focused !== surface && surface.contains(focused);
       if (!insideDialog) {
         event.preventDefault();
         (event.shiftKey ? last : first).focus();
@@ -298,6 +452,9 @@ export function Modal({
 
     return () => {
       document.removeEventListener('keydown', handleKeyDown, true);
+      // The background is handed back before focus returns: an inert opener
+      // cannot take focus, so the stack is updated first.
+      closeOverlay(overlay);
       const opener = openerRef.current;
       openerRef.current = null;
       // The opener may have been removed from a screen that re-rendered while
@@ -327,18 +484,17 @@ export function Modal({
   };
 
   return createPortal(
-    <div
-      ref={dialogRef}
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={titleId}
-      aria-describedby={describedBy}
-      tabIndex={-1}
-      style={styles.root}
-      onClick={handleOverlayClick}
-    >
+    <div ref={overlayRef} style={styles.root} onClick={handleOverlayClick}>
       <div aria-hidden="true" style={styles.scrim} />
-      <div ref={surfaceRef} style={styles.surface}>
+      <div
+        ref={surfaceRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={describedBy}
+        tabIndex={-1}
+        style={styles.surface}
+      >
         <h2 id={titleId} style={styles.title}>
           {title}
         </h2>

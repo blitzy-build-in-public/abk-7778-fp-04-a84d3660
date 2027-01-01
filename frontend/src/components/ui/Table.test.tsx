@@ -27,6 +27,10 @@
  *   supplied and generically otherwise, with the caption, header and body all
  *   inside it — so a keyboard-only user tabs to the scroller and scrolls it
  *   (plan 0.6.5).
+ * - Supplying `maxHeight` bounds that same region vertically — `max-height`
+ *   plus `overflow-y: auto` — and pins every header cell to its top edge on the
+ *   sticky layer; without it the region and the header cells keep the unbounded
+ *   styles they always had, so existing callers are untouched.
  *
  * The empty and loading assertions go through `StateMessage`'s accessible
  * output — `role="status"`, `aria-busy` only while loading, the message text —
@@ -49,7 +53,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Mock } from 'vitest';
 
 import { renderWithProviders } from '../../test/render';
-import { colors, transition } from '../../theme';
+import { colors, transition, zIndex } from '../../theme';
 import { Button } from './Button';
 import { Table } from './Table';
 import type { TableColumn } from './Table';
@@ -89,6 +93,9 @@ const SCROLL_REGION_CAPTION_NAME = `Scrollable table: ${CAPTION}`;
 
 /** Message `StateMessage` carries for an empty table given no `empty` prop. */
 const DEFAULT_EMPTY_MESSAGE = 'No data in this window.';
+
+/** Height the bounded-scroll cases cap the table's scroll region at. */
+const BOUNDED_HEIGHT = '24rem';
 
 /** Message `StateMessage` carries while the table is loading. */
 const LOADING_MESSAGE = 'Loading…';
@@ -724,6 +731,53 @@ describe('Table', () => {
       // outward-drawn ring away entirely.
       expect(region.style.outlineOffset).toBe('-2px');
       expect(region.style.outline).toBe('');
+    });
+
+    it('bounds the region and sticks the header cells to its top when maxHeight is supplied', () => {
+      const { container } = renderWithProviders(
+        <Table columns={COLUMNS} rows={[...ROWS]} rowKey={rowKeyOf} maxHeight={BOUNDED_HEIGHT} />,
+      );
+      const view = within(container);
+      const region = view.getByRole('region', { name: SCROLL_REGION_GENERIC_NAME });
+
+      // The bounded region is still the table's own scroller: it keeps its
+      // sideways scroll and its shrinkability and gains the vertical cap, so a
+      // long result set scrolls inside the primitive instead of stretching the
+      // page.
+      expect(region).toHaveAttribute('tabindex', '0');
+      expect(region.style.overflowX).toBe('auto');
+      expect(region.style.overflowY).toBe('auto');
+      expect(region.style.maxHeight).toBe(BOUNDED_HEIGHT);
+      expect(region.style.minWidth).toBe('0px');
+      expect(region.contains(view.getByRole('table'))).toBe(true);
+
+      // Every column header stays at the top of that box, on the sticky layer of
+      // the z-index contract, so a body row scrolling under it cannot cover it.
+      const headers = view.getAllByRole('columnheader');
+      expect(headers).toHaveLength(COLUMNS.length);
+      for (const header of headers) {
+        expect(header.style.position).toBe('sticky');
+        expect(header.style.top).toBe('0px');
+        expect(header.style.zIndex).toBe(String(zIndex.sticky));
+      }
+    });
+
+    it('leaves the region and the header cells unbounded when maxHeight is absent', () => {
+      const container = renderTable(ROWS);
+      const view = within(container);
+      const region = view.getByRole('region', { name: SCROLL_REGION_GENERIC_NAME });
+
+      // An unbounded caller's table is exactly what it was before the cap
+      // existed: no height limit, no vertical scrollbar and no sticky header.
+      expect(region.style.maxHeight).toBe('');
+      expect(region.style.overflowY).toBe('');
+      const headers = view.getAllByRole('columnheader');
+      expect(headers).toHaveLength(COLUMNS.length);
+      for (const header of headers) {
+        expect(header.style.position).toBe('');
+        expect(header.style.top).toBe('');
+        expect(header.style.zIndex).toBe('');
+      }
     });
   });
 });

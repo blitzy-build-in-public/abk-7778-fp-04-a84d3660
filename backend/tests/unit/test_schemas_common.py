@@ -1,10 +1,14 @@
-"""Unit tests for the shared paging response models in ``app.schemas.common``.
+"""Unit tests for the shared paging response models and host-id gate in ``app.schemas.common``.
 
 ``PageMeta`` and ``Paginated`` are the cursor-paging contracts every paged listing answers
 with (plan 0.7.3: ``{items, next_cursor}``). Like ``HealthComponent`` and the error
 envelope in the same module they are closed — ``extra="forbid"`` — so a body carrying a
 field the contract does not declare fails validation instead of silently losing it, and a
 parametrised ``Paginated[...]`` page keeps that configuration.
+
+``validated_host_id`` is the one gate every host-id path parameter calls: a malformed id
+is ``422 invalid_host_id`` with a fixed message that never echoes the rejected text, the
+same answer a malformed ``host_ids`` query selection gives (plan 0.7.2, plan 0.7.3).
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from app.schemas.common import (
     HealthComponent,
     PageMeta,
     Paginated,
+    validated_host_id,
 )
 
 PAGED_MODELS = [
@@ -176,3 +181,37 @@ def test_http_response_is_immutable() -> None:
 
     with pytest.raises(FrozenInstanceError):
         response.status_code = 200  # type: ignore[misc]
+
+
+# One canonical 26-character uppercase ULID, the shape hosts.id holds (plan 0.7.2).
+_CANONICAL_HOST_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+
+# Values that cannot name a host: the wrong length, lowercase letters, an excluded
+# Crockford letter and a query-fragment breakout, each refused with the same fixed text.
+_MALFORMED_HOST_IDS = [
+    pytest.param("not-an-ulid", id="not-a-ulid"),
+    pytest.param("01ARZ3NDEK", id="too-short"),
+    pytest.param("01arz3ndektsv4rrffq69g5fav", id="lowercase"),
+    pytest.param("01ARZ3NDEKTSV4RRFFQ69G5FAI", id="excluded-letter"),
+    pytest.param('01ARZ3NDEKTSV4RRFFQ69G5FAV" or true', id="injection"),
+]
+
+
+def test_validated_host_id_returns_a_canonical_ulid_unchanged() -> None:
+    assert validated_host_id(_CANONICAL_HOST_ID) == _CANONICAL_HOST_ID
+
+
+@pytest.mark.parametrize("value", _MALFORMED_HOST_IDS)
+def test_validated_host_id_refuses_a_malformed_value_with_a_fixed_422_message(
+    value: str,
+) -> None:
+    with pytest.raises(AppError) as excinfo:
+        validated_host_id(value)
+
+    error = excinfo.value
+    assert error.code is ErrorCode.invalid_host_id
+    assert error.status_code == 422
+    assert error.message == "host_id must be a 26-character uppercase ULID"
+    assert error.details == {}
+    assert value not in error.message
+    assert value not in str(error.envelope().model_dump())

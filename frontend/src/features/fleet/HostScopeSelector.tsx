@@ -212,10 +212,12 @@ function buildHostOptions(
     });
   }
 
-  // The active selection may be missing from the returned list — while the fleet
-  // list is loading or failed, or after the host was deleted. An option for it
-  // keeps the control showing the id the consumer is scoped to, so the scope
-  // cannot silently change just because the list is not available.
+  // The fallback option exists only while the fleet list has not answered: the
+  // caller hands the selected id through unchanged while `useHosts` is loading
+  // or unavailable, so the scope the consumer is bound to stays visible. Once
+  // the list has answered, an id it does not carry names no host, so the caller
+  // passes `null` and the picker shows "All hosts" rather than offering a raw
+  // id the fleet does not know.
   if (selectedHostId !== null && !hosts.some((host) => host.id === selectedHostId)) {
     options.push({ value: selectedHostId, label: selectedHostId });
   }
@@ -240,7 +242,7 @@ function collectLabels(hosts: readonly HostSummary[]): string[] {
 /**
  * Options of the label filter. "All labels" is rendered separately, so this is
  * the returned labels plus the active selection when the fleet no longer reports
- * it — the same rule as the host options.
+ * it.
  */
 function buildLabelOptions(labels: readonly string[], selected: string | null): ScopeOption[] {
   const options: ScopeOption[] = labels.map((label) => ({ value: label, label }));
@@ -287,6 +289,20 @@ export function HostScopeSelector({
   const hosts = hostsQuery.data ?? NO_HOSTS;
   const hostsUnavailable = hostsQuery.isError;
 
+  /*
+   * The host id the picker renders. Once the fleet list has answered, an id it
+   * does not carry names no host, so the control falls back to "All hosts"
+   * instead of showing and offering the raw id. Until it answers — loading or
+   * unavailable — the consumer's id stays visible, because the scope cannot be
+   * judged against a list the server has not sent. The consumer's own scope is
+   * untouched either way: only what the control displays is derived here.
+   */
+  const knownHostId =
+    selectedHostId !== null && hosts.some((host) => host.id === selectedHostId)
+      ? selectedHostId
+      : null;
+  const pickedHostId = hostsQuery.data === undefined ? selectedHostId : knownHostId;
+
   // One generated base feeds every id this instance renders, so the shell's
   // header instance and a page instance never share a DOM id.
   const generatedId = useId();
@@ -300,8 +316,8 @@ export function HostScopeSelector({
   // There is no option list to narrow when `showHost` is false; the search term
   // is still recorded for the consumer, which filters its own rows.
   const hostOptions = useMemo(
-    () => (showHost ? buildHostOptions(hosts, searchTerm, selectedHostId, appendStatus) : []),
-    [showHost, hosts, searchTerm, selectedHostId, appendStatus],
+    () => (showHost ? buildHostOptions(hosts, searchTerm, pickedHostId, appendStatus) : []),
+    [showHost, hosts, searchTerm, pickedHostId, appendStatus],
   );
   const reportedLabels = useMemo(() => collectLabels(hosts), [hosts]);
   const labelOptions = useMemo(
@@ -345,7 +361,7 @@ export function HostScopeSelector({
       // leaves `aria-label` off.
       aria-label={compact ? 'Host' : undefined}
       aria-describedby={compact && hostsUnavailable ? hostHintId : undefined}
-      value={selectedHostId ?? ''}
+      value={pickedHostId ?? ''}
       onChange={handleHostChange}
     >
       <option value="">All hosts</option>

@@ -109,7 +109,7 @@ from app.schemas.alerts import (
     AlertWithContext,
     ChannelConfig,
 )
-from app.schemas.common import AppError, ErrorCode
+from app.schemas.common import AppError, ErrorCode, validated_host_id
 from app.schemas.hosts import HostRead
 from app.services import notifications, realtime
 
@@ -2049,7 +2049,11 @@ async def put_override(
 ) -> AlertRuleOverrideRead:
     """Upsert one per-host override of a rule and return it.
 
-    An unknown rule id or host id is a 404, and so is the id of the system-owned host-down
+    ``host_id`` passes :func:`app.schemas.common.validated_host_id` before anything is
+    read, so a malformed host id answers ``422 invalid_host_id`` with a fixed message that
+    never echoes the rejected text — the same refusal a malformed host id in a path or in
+    a ``host_ids`` query selection answers. An unknown rule id or a well-formed host id
+    that names no row is a 404, and so is the id of the system-owned host-down
     rule: its instances ignore overrides, so no override for it can exist. Only the
     members the request supplied
     are written, so a partial override leaves the rest of an existing row as it
@@ -2071,6 +2075,7 @@ async def put_override(
     on one session answers the row the database now holds. Flushes and **does not
     commit**: the route owns the transaction.
     """
+    host_id = validated_host_id(host_id)
     await _load_operator_rule(session, rule_id)
     host = await session.get(Host, host_id)
     if host is None:

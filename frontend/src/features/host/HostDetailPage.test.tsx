@@ -9,16 +9,17 @@
  *
  * 1. The three states that stand in place of the whole layout: the loading
  *    message while the host read is in flight, "does not exist or was removed"
- *    for a `404` (or a route with no id at all), and the server's sentence with
- *    a Retry for any other failed read (AAP 0.14.1). A `404` is the server
- *    stating the host is gone, never a failed read to retry.
- * 2. The loaded layout: the host header, the six section tabs as real links
- *    whose selection comes from the URL alone, and the child route rendered
- *    through `<Outlet/>` inside the `role="tabpanel"` every tab points
- *    `aria-controls` at and the panel names its selected tab after
- *    (finding CR2-F03). A refresh that fails while the host is on screen
- *    keeps the last data the server sent and says the view may be stale
- *    (AAP 0.14.1).
+ *    under a level-1 heading for a `404` (or a route with no id at all), and
+ *    the server's sentence with a Retry for any other failed read (AAP 0.14.1).
+ *    A `404` is the server stating the host is gone, never a failed read to
+ *    retry.
+ * 2. The loaded layout: the breadcrumb link back to the fleet overview, the
+ *    host header, the six section tabs as real links whose selection comes from
+ *    the URL alone, and the child route rendered through `<Outlet/>` inside the
+ *    `role="tabpanel"` every tab points `aria-controls` at and the panel names
+ *    its selected tab after (finding CR2-F03). A refresh that fails while the
+ *    host is on screen keeps the last data the server sent and says the view
+ *    may be stale (AAP 0.14.1).
  * 3. The single `host:<id>` push subscription: held while the host is on
  *    screen, released through the disposer on unmount, and never held for a
  *    host the server said does not exist.
@@ -127,6 +128,13 @@ const FAULT_MESSAGE = 'Database is unavailable';
 const STATE_REGION_LABEL = 'Host detail';
 const HEADER_REGION_LABEL = 'Host status';
 const TAB_LIST_LABEL = 'Host sections';
+const BREADCRUMB_LABEL = 'Breadcrumb';
+
+/** Where the breadcrumb's link lands: the fleet overview at the site root. */
+const FLEET_PATH = '/';
+
+/** The heading the unknown-host screen carries. */
+const NOT_FOUND_HEADING = 'Host not found';
 
 /** The witness each child route renders, so what the outlet mounted is identifiable. */
 const METRICS_WITNESS = 'host metrics section witness';
@@ -298,6 +306,11 @@ describe('HostDetailPage: the host read states', () => {
     expect(alert).toHaveTextContent(NOT_FOUND_MESSAGE);
     // The server's own 404 wording is not what the operator is shown.
     expect(alert).not.toHaveTextContent('Host not found');
+    // The screen carries its own heading, and neither the heading nor the
+    // message echoes the id that was asked for.
+    const heading = within(region).getByRole('heading', { level: 1, name: NOT_FOUND_HEADING });
+    expect(heading).not.toHaveTextContent(HOST_ID);
+    expect(within(region).getAllByRole('heading')).toHaveLength(1);
     expect(screen.queryByRole('tablist')).toBeNull();
     // A 404 is an answer, not a failure to retry: one read and no loop.
     expect(installed.callsFor('GET', '/api/v1/hosts/:id')).toHaveLength(1);
@@ -448,6 +461,27 @@ describe('HostDetailPage: the loaded host', () => {
     // header made its own one metrics read for the host.
     expect(within(panel).getByText(METRICS_WITNESS)).toBeInTheDocument();
     expect(installed.callsFor('GET', '/api/v1/hosts/:id/metrics')).toHaveLength(1);
+  });
+
+  it('offers the fleet overview from a breadcrumb link above the host header', async () => {
+    installStub(loadedHostHandlers());
+
+    renderHostPage(`/hosts/${HOST_ID}`);
+
+    const page = await screen.findByRole('region', { name: `Host ${HOST_NAME}` });
+    const breadcrumb = within(page).getByRole('navigation', { name: BREADCRUMB_LABEL });
+    const backLink = within(breadcrumb).getByRole('link', { name: BACK_TO_FLEET_LABEL });
+    expect(backLink).toHaveAttribute('href', FLEET_PATH);
+
+    // The breadcrumb sits above the host header, as the page's first content.
+    const header = within(page).getByRole('region', { name: HEADER_REGION_LABEL });
+    expect(
+      breadcrumb.compareDocumentPosition(header) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    fireEvent.click(backLink);
+
+    expect(await screen.findByText(FLEET_WITNESS)).toBeInTheDocument();
   });
 
   const SELECTION_CASES: readonly {

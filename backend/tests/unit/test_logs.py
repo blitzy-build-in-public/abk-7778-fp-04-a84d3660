@@ -798,7 +798,7 @@ async def test_search_binds_the_term_orders_descending_and_clamps_the_page() -> 
     assert "ORDER BY log_entries.ts DESC, log_entries.id DESC" in sql
     params = statement.compile().params
     assert "payment-gateway" in params.values()
-    assert logs._MAX_LIMIT in params.values()
+    assert logs.MAX_LIMIT in params.values()
 
 
 async def test_search_skips_the_full_text_predicate_for_a_blank_query() -> None:

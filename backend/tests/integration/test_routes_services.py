@@ -88,7 +88,14 @@ async def _report(
     *,
     now: datetime = NOW,
 ) -> None:
-    """Run one report the way ingest does: apply, commit, then drop the identity map."""
+    """Run one report the way ingest does: stamp the host, apply, commit, drop the identity map.
+
+    ``ingest._apply_host_updates`` writes the report's receipt moment to
+    ``hosts.last_report_at`` in the same transaction discovery runs in — the instant
+    ``GET /api/v1/services`` answers as ``last_check`` — so the helper stamps it on the
+    host row here.
+    """
+    host.last_report_at = now
     await discovery.apply_inventory(session, host, inventory, now=now)
     await session.commit()
     session.expunge_all()
@@ -190,6 +197,29 @@ async def test_list_returns_ports_status_and_last_check_for_discovered_services(
     assert unmatched.status_code == 200
     assert unmatched.json() == []
 
+    # A second identical report refreshes ``last_check`` on both rows even though neither
+    # service changed status: the wire value is when discovery last evaluated the service,
+    # which every accepted report does, not the instant of its latest health event.
+    await _report(
+        db_session,
+        await _host_row(db_session, host.id),
+        _sim_inventory(),
+        now=NOW + timedelta(seconds=30),
+    )
+    refreshed = await client.get(
+        "/api/v1/services",
+        params={"host_id": host.id},
+        headers=viewer_headers,
+    )
+    assert refreshed.status_code == 200
+    refreshed_rows = refreshed.json()
+    assert [row["service"]["signature"] for row in refreshed_rows] == ["nginx", "redis"]
+    assert [row["status"] for row in refreshed_rows] == ["ok", "ok"]
+    assert [datetime.fromisoformat(row["last_check"]) for row in refreshed_rows] == [
+        NOW + timedelta(seconds=30),
+        NOW + timedelta(seconds=30),
+    ]
+
 
 async def test_stopping_redis_flips_its_status_and_clears_its_ports(
     client: httpx.AsyncClient,
@@ -217,6 +247,7 @@ async def test_stopping_redis_flips_its_status_and_clears_its_ports(
     rows = {row["service"]["signature"]: row for row in listed.json()}
     assert rows["nginx"]["status"] == "ok"
     assert rows["nginx"]["service"]["ports"] == [80]
+    assert datetime.fromisoformat(rows["nginx"]["last_check"]) == NOW + timedelta(seconds=30)
     assert rows["redis"]["status"] == "down"
     assert rows["redis"]["service"]["status"] == "down"
     assert rows["redis"]["service"]["ports"] == []
@@ -239,6 +270,32 @@ async def test_stopping_redis_flips_its_status_and_clears_its_ports(
     )
     assert bounded.status_code == 200
     assert [event["status"] for event in bounded.json()["events"]] == ["ok"]
+
+    # The host reports once more without redis: nothing new is appended to the history,
+    # and both rows' ``last_check`` moves to the new receipt instant — the stopped service
+    # is re-checked as ``down`` on every report, so it does not freeze at its last event.
+    await _report(
+        db_session,
+        await _host_row(db_session, host.id),
+        _sim_inventory(redis=False),
+        now=NOW + timedelta(seconds=60),
+    )
+    rechecked = await client.get(
+        "/api/v1/services",
+        params={"host_id": host.id},
+        headers=viewer_headers,
+    )
+    assert rechecked.status_code == 200
+    assert {
+        row["service"]["signature"]: (
+            row["status"],
+            datetime.fromisoformat(row["last_check"]),
+        )
+        for row in rechecked.json()
+    } == {
+        "nginx": ("ok", NOW + timedelta(seconds=60)),
+        "redis": ("down", NOW + timedelta(seconds=60)),
+    }
 
 
 # ------------------------------------------------------------------- bounded history page

@@ -854,10 +854,10 @@ async def test_health_reports_a_failed_channel_sweep_in_the_agent_channels_compo
     """A failed channel sweep turns ``agent_channels.ok`` false with the fixed detail.
 
     The sweep is the ``agent_channels`` scheduler job, so its ``last_error`` is the last
-    reap outcome and the component derives ``ok`` from it on both surfaces. ``detail`` keeps
-    the connected count, adds the fixed suffix and never echoes the job's error text — the
-    unauthenticated probe publishes this component too — while ``workers`` names the same
-    failing job.
+    reap outcome and the component derives ``ok`` from it on both surfaces. The signed-in
+    report keeps the connected count and adds the fixed suffix; the unauthenticated probe,
+    which needs no token, carries the fixed sentence alone with no counter. Neither echoes
+    the job's error text, while ``workers`` names the same failing job.
     """
 
     async def _failed_sweep() -> None:
@@ -883,14 +883,20 @@ async def test_health_reports_a_failed_channel_sweep_in_the_agent_channels_compo
         body = await _health(client, viewer_headers)
         probe = await client.get(HEALTHZ_PATH)
 
-    sweep_failed = {"ok": False, "detail": "0 connected; channel sweep failed"}
-    assert _component(body, "agent_channels") == sweep_failed
+    assert _component(body, "agent_channels") == {
+        "ok": False,
+        "detail": "0 connected; channel sweep failed",
+    }
     workers = _component(body, "workers")
     assert workers["ok"] is False
     assert workers["detail"] == f"failing jobs: {scheduler_module.JOB_AGENT_CHANNELS}"
 
     assert probe.status_code == 200
-    assert _component(probe.json(), "agent_channels") == sweep_failed
+    assert _component(probe.json(), "agent_channels") == {
+        "ok": False,
+        "detail": "channel sweep failed",
+    }
+    assert "0 connected" not in probe.text
     assert "registry sweep failed" not in probe.text
 
 

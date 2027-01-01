@@ -4,9 +4,9 @@ What is asserted here is the wire contract of ``GET /api/v1/logs`` over the real
 the ``tsvector`` search the migration's trigger indexes, the outer join that renders the
 source name, the ``ts DESC, id DESC`` order, the opaque ``(ts, id)`` cursor that pages it,
 the half-open ``[start, stop)`` window, the relative ``from`` look-back resolved against the
-wall clock, the 1-500 page clamp and the role gate of the route. The router delegates all of
-that to ``app.services.logs.search``; the database is what proves the delegation answers the
-contract an operator reads.
+wall clock, the 1-500 page bound the query parameter declares and the role gate of the
+route. The router delegates all of that to ``app.services.logs.search``; the database is
+what proves the delegation answers the contract an operator reads.
 
 The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
 migrations build — the ``log_entries`` parent, the ``tsvector`` trigger and the
@@ -52,7 +52,7 @@ CORPUS_INSTANT = datetime(2026, 5, 4, 12, 0, tzinfo=UTC)
 SEARCH_PHRASE = "payment-gateway"
 SEARCH_PHRASE_HITS = 6
 
-# The page of 600 lines stored for the second host, so the 500-row clamp has something to cut.
+# The page of 600 lines stored for the second host, so a 500-row page has something to cut.
 BULK_LINES = 600
 BULK_START = datetime(2026, 5, 4, 11, 0, tzinfo=UTC)
 
@@ -315,27 +315,56 @@ async def test_a_tampered_cursor_is_invalid_cursor_at_422(
 
 
 @pytest.mark.parametrize(
+    "limit",
+    ["0", "-5", "501", "1000", "abc"],
+    ids=["zero", "negative", "one-past-the-ceiling", "far-above-the-ceiling", "non-integer"],
+)
+async def test_a_limit_outside_the_page_bound_is_a_validation_error(
+    client: httpx.AsyncClient,
+    seeded: _Seeded,
+    viewer_headers: dict[str, str],
+    limit: str,
+) -> None:
+    """A page size off either end of 1-500, or not an integer, is refused 422 naming ``limit``.
+
+    The store holds rows to page through, so the refusal is about the parameter and not
+    about an empty result: ``limit`` is bounded on the query parameter with the same window
+    the log service holds, the way ``GET /services/{id}/health`` bounds its own page size.
+    """
+    response = await _search(client, viewer_headers, {"limit": limit})
+
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "validation_error"
+    assert set(error["details"]["fields"]) == {"limit"}
+
+
+@pytest.mark.parametrize(
     ("params", "expected_rows"),
     [
-        pytest.param({"limit": "1000"}, 500, id="clamped-down-to-500"),
-        pytest.param({"limit": "0"}, 1, id="clamped-up-to-1"),
-        pytest.param({"limit": "1"}, 1, id="exactly-one"),
+        pytest.param({"limit": "1"}, 1, id="smallest-page"),
+        pytest.param({"limit": "500"}, 500, id="largest-page"),
+        pytest.param({}, 100, id="default-page"),
     ],
 )
-async def test_the_page_clamp_applies_through_the_route(
+async def test_a_limit_inside_the_page_bound_sizes_the_page(
     client: httpx.AsyncClient,
     seeded: _Seeded,
     viewer_headers: dict[str, str],
     params: Mapping[str, str],
     expected_rows: int,
 ) -> None:
-    """``limit`` outside 1-500 is clamped by the service, never refused."""
+    """``limit`` within 1-500 sizes the page, and an absent ``limit`` takes the default 100."""
     response = await _search(client, viewer_headers, {"host_id": seeded.other_host_id, **params})
 
     assert response.status_code == 200
     body = response.json()
-    assert len(body["items"]) == expected_rows
-    assert all(item["host_id"] == seeded.other_host_id for item in body["items"])
+    items = body["items"]
+    assert len(items) == expected_rows
+    assert all(item["host_id"] == seeded.other_host_id for item in items)
+    # The bulk lines are stamped one second apart, so the page is the newest rows in order.
+    assert items[0]["message"] == f"web-2 bulk line {BULK_LINES - 1}"
+    assert items[-1]["message"] == f"web-2 bulk line {BULK_LINES - expected_rows}"
     assert body["next_cursor"] is not None
 
 

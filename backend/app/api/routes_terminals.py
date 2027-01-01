@@ -131,7 +131,7 @@ from app.api.deps import (
     ticket_dependency,
 )
 from app.db.models import Host
-from app.schemas.common import AppError, ErrorCode, ErrorEnvelope
+from app.schemas.common import AppError, ErrorCode, ErrorEnvelope, validated_host_id
 from app.schemas.terminals import (
     TERMINAL_INPUT_CHUNK_CHARS,
     TerminalClientFrame,
@@ -184,8 +184,10 @@ _ERROR_DESCRIPTIONS: Final[dict[int, str]] = {
         "one must be closed before another is opened."
     ),
     422: (
-        "The request body failed validation: `cols` must be 20-500 and `rows` 5-200. The "
-        "uniform error envelope carries the detail in `details`."
+        "The request body failed validation — `cols` must be 20-500 and `rows` 5-200 — or "
+        "the path id is not a 26-character uppercase ULID (`invalid_host_id`, with a fixed "
+        "message that does not echo the rejected text). The uniform error envelope carries "
+        "the detail in `details`."
     ),
     429: (
         f"The limit of {TERMINAL_CREATE_LIMIT[0]} terminal sessions per "
@@ -239,7 +241,10 @@ async def create_terminal_session(
 ) -> TerminalSessionResponse:
     """Open a shell on one host and answer how to join it.
 
-    The host is resolved here, ``404 not_found`` when the id names no row. Everything
+    The host is resolved here: the path id is gated by
+    :func:`app.schemas.common.validated_host_id` first, so a malformed id answers ``422
+    invalid_host_id`` with a fixed message and a well-formed id that names no row answers
+    ``404 not_found``. Everything
     else — the operator role re-check, the two-sessions-per-host ceiling (``409
     conflict``), the ULID session id, the ticket bound to it (``resource=stream``, with
     the session id carried on the ticket), the ``pty.open`` stream on the host's control
@@ -255,13 +260,14 @@ async def create_terminal_session(
     a minute per user (plan 0.7.3), refused ``429`` with ``Retry-After`` before any row
     is read.
     """
-    host = await session.get(Host, id)
+    host_id = validated_host_id(id)
+    host = await session.get(Host, host_id)
     if host is None:
         raise AppError(
             code=ErrorCode.not_found,
             message=_HOST_NOT_FOUND,
             status_code=404,
-            details={"host_id": id},
+            details={"host_id": host_id},
         )
     # End the read-only lookup's transaction before the shell is opened on the host's agent:
     # a pooled connection held idle-in-transaction across a slow handshake would starve the

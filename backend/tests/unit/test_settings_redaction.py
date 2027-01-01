@@ -4,10 +4,14 @@ Plan 0.4.7 requires a redaction filter that strips authorization headers and
 webhook URLs from logs, and 0.14.1 requires secrets to be redacted by a filter
 rather than by reviewer discipline. That means the filter must scrub
 ``Authorization`` headers whatever their scheme, webhook URLs on any host, the
-single-use ``ticket`` query parameter a browser socket presents, and every
-record the process logs — including a record propagated from an application
-logger when no root handler exists, which is how uvicorn's logging
-configuration leaves the process.
+single-use ``ticket`` query parameter a browser socket presents, ``Cookie`` and
+``Set-Cookie`` header values, and every record the process logs — including a
+record propagated from an application logger when no root handler exists, which
+is how uvicorn's logging configuration leaves the process. Two server-side leaks
+no pattern reaches are closed beside the filter: uvicorn's own loggers are held
+at an INFO floor, so its protocol output never prints the handshake cookie header
+or a raw WebSocket frame payload, and the query string is dropped from uvicorn's
+access line, where a percent-encoded credential defeats every pattern.
 """
 
 from __future__ import annotations
@@ -43,6 +47,25 @@ _TICKET_VALUE = "ticket-unit" + "-value" * 3
 # are assembled at run time like the credentials above.
 _SMTP_USERNAME = "verify-user-" + "unit"
 _BOOTSTRAP_PASSWORD = "verify-seed" + "-pass" + "-unit"
+# The refresh token the dashboard's ``fleetview_refresh`` cookie carries is issued
+# at run time, so no configured secret can match it; it is assembled at run time
+# like the credentials above.
+_REFRESH_COOKIE = "refresh-unit" + "-value" * 4
+# The percent-encoded operator query the QA run sent: an ``Authorization: Bearer``
+# credential, a Slack webhook URL and a DSN in one search, encoded as a client
+# sends them. Percent-encoding leaves ``+`` and ``%3A`` where every redaction
+# pattern expects whitespace, ``://`` or ``@``, which is why uvicorn's access line
+# drops the query string instead of masking it. Assembled from parts as above.
+_ENCODED_CREDENTIAL_QUERY = (
+    "q=Authorization%3A+Bearer+"
+    + _BEARER_TOKEN
+    + "+webhook+"
+    + _SLACK_WEBHOOK.replace(":", "%3A").replace("/", "%2F")
+    + "+postgresql%3A%2F%2Ffleetview%3A"
+    + _DSN_PASSWORD
+    + "%40postgres%3A5432%2Ffleetview"
+    + "&limit=5"
+)
 
 # Loggers whose configuration install_log_redaction touches or the tests set up.
 _TOUCHED_LOGGER_NAMES = (
@@ -50,6 +73,7 @@ _TOUCHED_LOGGER_NAMES = (
     "uvicorn",
     "uvicorn.error",
     "uvicorn.access",
+    "uvicorn.asgi",
     "sqlalchemy.engine",
     "influxdb_client",
     "httpx",
@@ -224,6 +248,41 @@ def test_ticket_query_parameter_value_is_redacted(text: str, expected: str) -> N
 )
 def test_query_strings_without_a_ticket_parameter_are_left_alone(text: str) -> None:
     assert redact(text) == text
+
+
+# A ``Cookie`` header is where a live refresh token reaches a log line: uvicorn's
+# protocol output prints the handshake headers verbatim and the token is issued at
+# run time, so no registered secret can match it. The header name is what is
+# masked around, so the name stays readable — ``cookie: ***`` — and the value never
+# survives: a bare header value masks to the end of its line (its attributes
+# included), a quoted mapping member to its closing quote so the fields after it
+# stay readable.
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (f"< cookie: fleetview_refresh={_REFRESH_COOKIE}; other=1", "< cookie: ***"),
+        (
+            f"set-cookie: fleetview_refresh={_REFRESH_COOKIE}; Path=/; HttpOnly",
+            "set-cookie: ***",
+        ),
+        (f"Cookie: fleetview_refresh={_REFRESH_COOKIE}", "Cookie: ***"),
+        (
+            f"'cookie': 'fleetview_refresh={_REFRESH_COOKIE}'",
+            "'cookie': '***'",
+        ),
+        (
+            f"{{'cookie': 'fleetview_refresh={_REFRESH_COOKIE}', 'status': 200}}",
+            "{'cookie': '***', 'status': 200}",
+        ),
+    ],
+)
+def test_cookie_header_value_is_redacted_and_the_header_name_stays_readable(
+    text: str, expected: str
+) -> None:
+    redacted = redact(text)
+    assert redacted == expected
+    assert "cookie" in redacted.lower()
+    assert _REFRESH_COOKIE not in redacted
 
 
 def test_install_log_redaction_covers_propagated_application_records(
@@ -675,6 +734,77 @@ def test_install_log_redaction_is_idempotent() -> None:
         assert sum(isinstance(item, RedactionFilter) for item in filters) == 1
 
 
+@pytest.mark.parametrize(
+    ("level", "expected"),
+    [
+        pytest.param(logging.DEBUG, logging.INFO, id="debug-raised-to-info"),
+        pytest.param(logging.NOTSET, logging.INFO, id="unset-raised-to-info"),
+        pytest.param(logging.INFO, logging.INFO, id="info-kept"),
+        pytest.param(logging.WARNING, logging.WARNING, id="operator-warning-kept"),
+        pytest.param(logging.ERROR, logging.ERROR, id="operator-error-kept"),
+    ],
+)
+def test_install_log_redaction_holds_a_uvicorn_logger_at_the_info_floor(
+    level: int, expected: int
+) -> None:
+    """Uvicorn's own loggers never emit below INFO; the root logger is untouched.
+
+    ``--log-level debug`` sets ``uvicorn.error``, ``uvicorn.access`` and
+    ``uvicorn.asgi`` to DEBUG, and the websockets protocol uvicorn drives then
+    logs every handshake header — the refresh-token cookie among them — and every
+    raw frame payload. The install raises a level below INFO, DEBUG or unset, to
+    the floor, keeps a level an operator raised, and leaves the root logger —
+    where the application's own records keep the verbosity the operator chose —
+    exactly as it was.
+    """
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG)
+    logger = logging.getLogger("uvicorn.error")
+    logger.setLevel(level)
+
+    install_log_redaction()
+
+    assert logger.level == expected
+    install_log_redaction()
+    assert logger.level == expected
+    assert root.level == logging.DEBUG
+    for name in ("uvicorn", "uvicorn.access", "uvicorn.asgi"):
+        assert logging.getLogger(name).level >= logging.INFO
+
+
+def test_uvicorn_protocol_debug_records_are_dropped_while_info_still_reaches_the_handler() -> None:
+    """A handshake header or frame payload logged at DEBUG never reaches the handler.
+
+    uvicorn's websockets protocol logs every handshake header (``< cookie:
+    fleetview_refresh=...``, ``< user-agent: ...``) and every frame payload on the
+    ``uvicorn.error`` logger at DEBUG. No pattern can mask a frame payload — it is
+    terminal keystrokes or stream content (plan 0.4.3, 0.4.5) — so the install
+    holds that logger at INFO: the debug records below are dropped at the logger's
+    level and the INFO line still reaches the handler.
+    """
+    uvicorn_error = logging.getLogger("uvicorn.error")
+    uvicorn_error.handlers = []
+    uvicorn_error.propagate = False
+    uvicorn_error.setLevel(logging.DEBUG)
+    buffer = io.StringIO()
+    handler = logging.StreamHandler(buffer)
+    handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+    uvicorn_error.addHandler(handler)
+
+    install_log_redaction()
+
+    uvicorn_error.debug("< %s: %s", "cookie", f"fleetview_refresh={_REFRESH_COOKIE}")
+    uvicorn_error.debug("< %s '%s' [%d bytes]", "TEXT", '{"action": "subscribe"}', 22)
+    assert buffer.getvalue() == ""
+
+    uvicorn_error.info("WebSocket %s [accepted]", "/api/v1/stream")
+
+    output = buffer.getvalue()
+    assert _REFRESH_COOKIE not in output
+    assert "TEXT" not in output
+    assert output == "INFO: WebSocket /api/v1/stream [accepted]\n"
+
+
 class _ArgsReadingFormatter(logging.Formatter):
     """A ``%(message)s`` formatter that also reads ``record.args``.
 
@@ -729,9 +859,17 @@ def test_uvicorn_access_formatter_formats_a_scrubbed_record(
     assert buffer.getvalue() == '127.0.0.1:5555 - "GET /api/v1/hosts HTTP/1.1" 200 OK\n'
 
 
-def test_uvicorn_access_formatter_redacts_a_credential_in_the_request_path(
+def test_uvicorn_access_formatter_drops_a_credential_query_from_the_request_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """No credential-shaped query text survives in the access line's request line.
+
+    uvicorn's access record carries the request target with its query string in
+    ``record.args[2]``, where percent-encoding defeats every redaction pattern.
+    The install therefore strips the query string from the record rather than
+    masking it: the formatter's request line is the path alone, and the webhook
+    URL, its host and the ``?url=`` parameter are absent from the line.
+    """
     from uvicorn.logging import AccessFormatter
 
     access = logging.getLogger("uvicorn.access")
@@ -758,8 +896,9 @@ def test_uvicorn_access_formatter_redacts_a_credential_in_the_request_path(
 
     output = buffer.getvalue()
     assert "--- Logging error ---" not in stderr.getvalue()
-    assert "/hook?url=***" in output
+    assert output == '127.0.0.1:5555 - "GET /hook HTTP/1.1" 200 OK\n'
     assert "slackstub" not in output
+    assert "?url=" not in output
 
 
 @pytest.mark.parametrize(
@@ -800,10 +939,16 @@ def test_uvicorn_handshake_log_line_redacts_the_ticket_value(
     assert f'INFO: 127.0.0.1:42372 - "WebSocket /api/v1/stream?ticket=***"{suffix}' in output
 
 
-def test_uvicorn_access_formatter_redacts_a_ticket_in_the_request_path(
+def test_uvicorn_access_formatter_drops_a_ticket_query_from_the_request_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A ``?ticket=`` value in an access-logged request target is masked, args kept."""
+    """A ``?ticket=`` value in an access-logged target is dropped with its query string.
+
+    The browser socket's single-use ticket is the credential uvicorn's access
+    line carried in ``record.args[2]``; with the query string removed the line
+    names the path alone, so neither the ticket nor the ``?ticket=`` parameter is
+    logged while the other four access fields stay intact.
+    """
     from uvicorn.logging import AccessFormatter
 
     access = logging.getLogger("uvicorn.access")
@@ -830,5 +975,53 @@ def test_uvicorn_access_formatter_redacts_a_ticket_in_the_request_path(
 
     output = buffer.getvalue()
     assert "--- Logging error ---" not in stderr.getvalue()
-    assert "/api/v1/stream?ticket=***" in output
+    assert output == '127.0.0.1:5555 - "GET /api/v1/stream HTTP/1.1" 403 Forbidden\n'
     assert _TICKET_VALUE not in output
+    assert "?ticket=" not in output
+
+
+@pytest.mark.parametrize(
+    ("target", "absent"),
+    [
+        pytest.param(
+            f"/api/v1/logs?{_ENCODED_CREDENTIAL_QUERY}",
+            (_BEARER_TOKEN, _DSN_PASSWORD, "Authorization", "postgresql", "limit=5"),
+            id="percent-encoded-credentials",
+        ),
+        pytest.param("/api/v1/logs?limit=5", ("limit=5",), id="ordinary-query"),
+    ],
+)
+def test_uvicorn_access_formatter_drops_the_query_string_of_any_request_target(
+    monkeypatch: pytest.MonkeyPatch, target: str, absent: tuple[str, ...]
+) -> None:
+    """The access line's request target is the path alone, whatever the query holds.
+
+    The five access fields stay in ``record.args`` so uvicorn's formatter still
+    unpacks them; only the query string — the one part a percent-encoded
+    credential can hide in — is removed from the target. The formatted line
+    carries no ``?`` and no ``%`` at all, and formatting raises no logging error.
+    """
+    from uvicorn.logging import AccessFormatter
+
+    access = logging.getLogger("uvicorn.access")
+    access.handlers = []
+    access.propagate = False
+    access.setLevel(logging.INFO)
+    buffer = io.StringIO()
+    handler = logging.StreamHandler(buffer)
+    handler.setFormatter(AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s'))
+    access.addHandler(handler)
+
+    stderr = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr)
+    install_log_redaction()
+
+    access.info('%s - "%s %s HTTP/%s" %s', "127.0.0.1:5555", "GET", target, "1.1", 200)
+
+    output = buffer.getvalue()
+    assert "--- Logging error ---" not in stderr.getvalue()
+    assert output == '127.0.0.1:5555 - "GET /api/v1/logs HTTP/1.1" 200 OK\n'
+    assert "?" not in output
+    assert "%" not in output
+    for text in absent:
+        assert text not in output

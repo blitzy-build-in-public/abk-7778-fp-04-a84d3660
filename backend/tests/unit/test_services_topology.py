@@ -54,6 +54,11 @@ a network or a socket:
   marked stale on its node while keeping its last known ports;
 * the address memo: the same address parsed twice is the same object, a malformed
   one is still ``None``, and the memo is bounded at ``_MAX_CACHED_ADDRESSES``;
+* a host that is reporting but whose inventory this process has not received yet —
+  the window right after a restart, since the cache is memory-only — reads stale on its
+  node and on the response until its next report arrives, while a host that owes no
+  inventory (a ``pending`` one, or one that is not reporting) does not, and that
+  warming snapshot is still a successful refresh for ``stats``;
 * ``stats`` summarises the cache as ``{hosts, nodes, links, stale}`` and
   ``reset_topology`` clears it.
 
@@ -919,9 +924,14 @@ async def test_refresh_drops_a_build_that_raced_a_host_delete(
     # alone.
     if reported:
         _record(HOST_A, _inventory(listeners=[_listener(80)]), host_name="sim-a")
+        row_a = _row(HOST_A, "sim-a")
+    else:
+        # A host that only has a row and has never reported reads ``pending``: its empty
+        # node is the truth, not a missing inventory, so the snapshot is complete anyway.
+        row_a = _row(HOST_A, "sim-a", status="pending", last_report_at=None)
     _record(HOST_B, _inventory(listeners=[_listener(5432)]), host_name="sim-b")
     _record(HOST_C, _inventory(listeners=[_listener(443)]), host_name="sim-c")
-    session = _FakeSession([_row(HOST_A, "sim-a"), _row(HOST_B, "sim-b"), _row(HOST_C, "sim-c")])
+    session = _FakeSession([row_a, _row(HOST_B, "sim-b"), _row(HOST_C, "sim-c")])
     await topology.refresh(session, now=NOW)
     before = await topology.snapshot(session, now=NOW)
     assert sorted(_nodes_by_id(before)) == [HOST_A, HOST_B, HOST_C]
@@ -1286,7 +1296,9 @@ async def test_a_row_offering_its_columns_only_by_name_is_read() -> None:
     response = await topology.snapshot(_FakeSession([row]), now=NOW)
 
     node = _only_node(response)
-    assert (node.id, node.label, node.status, node.stale) == (HOST_A, "sim-a", "up", False)
+    # The row reads up with a recent report and this process holds no inventory for it:
+    # the empty node is "not yet received", so it carries the staleness marker.
+    assert (node.id, node.label, node.status, node.stale) == (HOST_A, "sim-a", "up", True)
 
 
 async def test_a_row_with_no_name_or_status_uses_the_host_id_and_pending() -> None:
@@ -1314,7 +1326,9 @@ async def test_a_host_row_report_interval_defaults_to_thirty_seconds(
     report_interval_seconds: object, stale: bool
 ) -> None:
     # The host last reported 100 seconds ago: stale against three 30-second intervals
-    # (90 s) and fresh against three 45-second ones (135 s).
+    # (90 s) and fresh against three 45-second ones (135 s). The inventory is cached, so
+    # the report age alone decides the node's staleness.
+    _record(HOST_A, host_name="sim-a", last_report_at=NOW - timedelta(seconds=100))
     rows = [
         _row(
             HOST_A,
@@ -1361,6 +1375,8 @@ async def test_a_host_row_report_interval_defaults_to_thirty_seconds(
 async def test_a_host_row_last_report_at_is_read_as_aware_utc(
     last_report_at: datetime | None, stale: bool
 ) -> None:
+    # The inventory is cached, so the report age is what decides the node's staleness.
+    _record(HOST_A, host_name="sim-a", last_report_at=NOW)
     rows = [_row(HOST_A, "sim-a", last_report_at=last_report_at)]
 
     response = await topology.snapshot(_FakeSession(rows), now=NOW)
@@ -1382,6 +1398,8 @@ async def test_a_host_row_last_report_at_is_read_as_aware_utc(
 async def test_a_down_or_degraded_host_is_marked_stale_whatever_its_last_report(
     status: str, stale: bool
 ) -> None:
+    # The inventory is cached, so the status and the report age decide the node's staleness.
+    _record(HOST_A, host_name="sim-a", last_report_at=NOW)
     rows = [_row(HOST_A, "sim-a", status=status, last_report_at=NOW)]
 
     response = await topology.snapshot(_FakeSession(rows), now=NOW)
@@ -1403,6 +1421,86 @@ async def test_a_host_silent_past_three_report_intervals_is_stale_and_keeps_its_
 
     node = _only_node(response)
     assert (node.stale, node.ports) == (True, [80])
+
+
+async def test_a_reporting_host_without_a_cached_inventory_reads_stale_until_it_reports() -> None:
+    # A restart empties the memory-only cache (plan 0.4.4 keeps no topology table) while
+    # the hosts row still reads up with a recent last_report_at. The empty port list is
+    # "not yet received", so the node and the response both read stale — for either
+    # include_external shape — and the rebuild that built it was not a failed refresh,
+    # so stats() keeps its four keys with stale 0.
+    rows = [_row(HOST_A, "sim-a", status="up", last_report_at=NOW)]
+    session = _FakeSession(rows)
+
+    warming = await topology.snapshot(session, now=NOW)
+
+    node = _only_node(warming)
+    assert (node.status, node.ports, node.stale) == ("up", [], True)
+    assert warming.links == []
+    assert warming.stale is True
+    internal = await topology.snapshot(session, include_external=False, now=NOW)
+    assert (internal.nodes, internal.links, internal.stale) == (warming.nodes, [], True)
+    assert topology.stats() == {"hosts": 0, "nodes": 1, "links": 0, "stale": 0}
+
+    _record(HOST_A, _inventory(listeners=[_listener(80)]), host_name="sim-a")
+    reported_at = NOW + timedelta(seconds=30)
+    await topology.refresh(session, now=reported_at)
+
+    reported = await topology.snapshot(session, now=reported_at)
+    node = _only_node(reported)
+    assert (node.status, node.ports, node.stale) == ("up", [80], False)
+    assert reported.stale is False
+    assert topology.stats() == {"hosts": 1, "nodes": 1, "links": 0, "stale": 0}
+
+    # The not-yet-populated marker clears with the snapshot it described, so a cleared
+    # cache owes no host an inventory.
+    topology.reset_topology()
+    cleared = await topology.snapshot(_FakeSession(), now=reported_at)
+    assert (cleared.nodes, cleared.links, cleared.stale) == ([], [], False)
+
+
+@pytest.mark.parametrize(
+    ("status", "last_report_at"),
+    [
+        pytest.param("pending", None, id="pending-never-reported"),
+        pytest.param("up", None, id="up-with-no-report-yet"),
+    ],
+)
+async def test_a_host_that_owes_no_inventory_is_not_marked_stale(
+    status: str, last_report_at: datetime | None
+) -> None:
+    # A host that has never reported is owed no inventory: its empty node is the truth,
+    # so neither the node nor the response carries a staleness marker.
+    rows = [_row(HOST_A, "sim-a", status=status, last_report_at=last_report_at)]
+
+    response = await topology.snapshot(_FakeSession(rows), now=NOW)
+
+    node = _only_node(response)
+    assert (node.status, node.ports, node.stale) == (status, [], False)
+    assert response.stale is False
+
+
+@pytest.mark.parametrize(
+    ("status", "node_stale"),
+    [
+        pytest.param("down", True, id="down"),
+        pytest.param("auth_failed", False, id="auth_failed"),
+        pytest.param("disabled", False, id="disabled"),
+    ],
+)
+async def test_a_non_reporting_host_without_a_cached_inventory_does_not_stale_the_snapshot(
+    status: str, node_stale: bool
+) -> None:
+    # A host that is not reporting is owed no inventory either: the response stays
+    # fresh, and only a ``down`` status marks the node itself stale.
+    rows = [_row(HOST_A, "sim-a", status=status, last_report_at=NOW)]
+
+    response = await topology.snapshot(_FakeSession(rows), now=NOW)
+
+    node = _only_node(response)
+    assert (node.status, node.ports, node.stale) == (status, [], node_stale)
+    assert response.stale is False
+    assert topology.stats() == {"hosts": 0, "nodes": 1, "links": 0, "stale": 0}
 
 
 async def test_host_nodes_sort_by_name_then_id_and_external_nodes_by_id() -> None:

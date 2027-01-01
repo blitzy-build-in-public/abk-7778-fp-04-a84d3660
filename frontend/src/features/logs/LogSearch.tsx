@@ -39,6 +39,16 @@
  *   `/hosts/{id}` — the screen's "open the host" action (AAP 0.7.5) — except for
  *   a blank id, which names no host and stays inert text.
  *
+ * The results table is bounded and responds to the space it is given. It is
+ * capped at nine steps of the spacing scale (`RESULTS_MAX_HEIGHT`), so the table
+ * primitive scrolls the rows under a sticky header instead of stretching the
+ * document and burying the Live tail card; and its wrapper is measured with a
+ * `ResizeObserver` so a box narrower than `LOG_RESULTS_COMPACT_BREAKPOINT_PX`
+ * gets one stacked `Log line` column — metadata above message — instead of a
+ * five-column table whose MESSAGE column sits off-screen behind a horizontal
+ * scroll. An unmeasured box stays wide, so the first paint renders the
+ * five-column table unchanged.
+ *
  * Every state a surface without content can be in has a message rather than a
  * blank panel (AAP 0.7.5): a loading table before the first response, the
  * retained table under a `Loading page…` status line while another page
@@ -50,7 +60,7 @@
  * primitives and every button is `Button`, and the global `:focus-visible`
  * ring in `styles/tokens.css` stays the focus indicator.
  */
-import { Fragment, useId, useState } from 'react';
+import { Fragment, useEffect, useId, useRef, useState } from 'react';
 import type { ChangeEvent, CSSProperties, FormEvent, ReactElement } from 'react';
 import { Link } from 'react-router';
 
@@ -65,7 +75,7 @@ import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
 import { DEFAULT_RANGE, RANGE_OPTIONS } from '../../hooks/useMetricRange';
 import type { TimeRange } from '../../hooks/useMetricRange';
-import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
+import { colors, fonts, fontSizes, lineHeight, space, spacePx } from '../../theme';
 import { formatLogTime, logLevelColor, logLevelTone, logLineKey } from './LogViewer';
 
 /* ============================================================================
@@ -74,6 +84,27 @@ import { formatLogTime, logLevelColor, logLevelTone, logLineKey } from './LogVie
 
 /** Level filter of the form: `all` sends no `level` parameter at all. */
 export type LogLevelFilter = 'all' | 'debug' | 'info' | 'warn' | 'error';
+
+/**
+ * The page sizes the form offers. Every one sits inside the `limit` window
+ * `GET /logs` accepts (1-500; the route refuses a value outside it with a 422
+ * naming `limit`), and 500 is that ceiling: an operator who wants a large page
+ * fetches it in one request instead of paging the same volume five times. The
+ * tuple is the single source of the offered set, so the select's options and
+ * the request's validation cannot drift apart.
+ */
+export const LOG_PAGE_SIZES = [100, 250, 500] as const;
+
+/** One of the page sizes the form offers. */
+export type LogPageSize = (typeof LOG_PAGE_SIZES)[number];
+
+/**
+ * Page size the screen requests until the operator chooses another: the
+ * `GET /logs` default (`limit=100`, bounded to 1-500 by the route). The
+ * server decides whether a page has a successor by returning `next_cursor`, so
+ * the cursor — not a fixed size — is what bounds a search.
+ */
+export const LOG_PAGE_SIZE: LogPageSize = 100;
 
 /**
  * One submitted filter set. `hostId` and `sourceId` are the empty string for
@@ -89,6 +120,11 @@ export interface LogSearchFilters {
   range: TimeRange;
   /** Free-text query, trimmed on submit. */
   q: string;
+  /**
+   * Rows requested for a page: one of the sizes the form offers, so a request
+   * never asks `GET /logs` for a limit the operator could not choose.
+   */
+  limit: LogPageSize;
 }
 
 /** The unfiltered search: every host, newest retained lines, last hour. */
@@ -98,6 +134,7 @@ export const DEFAULT_LOG_SEARCH_FILTERS: LogSearchFilters = {
   level: 'all',
   range: DEFAULT_RANGE,
   q: '',
+  limit: LOG_PAGE_SIZE,
 };
 
 /** The level choices, in the order `log_entries.level` stores them. */
@@ -108,14 +145,6 @@ export const LOG_LEVEL_OPTIONS: readonly { value: LogLevelFilter; label: string 
   { value: 'warn', label: 'Warning' },
   { value: 'error', label: 'Error' },
 ];
-
-/**
- * Page size the screen requests: the `GET /logs` default (`limit=100`,
- * clamped to 1-500 by the log service). The server decides whether a page has
- * a successor by returning `next_cursor`, so this constant is the only place
- * the size is stated.
- */
-export const LOG_PAGE_SIZE = 100;
 
 /**
  * The longest query the form submits. A free-text term longer than this is
@@ -160,6 +189,14 @@ export interface LogSearchProps {
   onNextPage: (nextCursor: string) => void;
   /** Pops the cursor stack and refetches the previous page. */
   onPreviousPage: () => void;
+  /**
+   * Receives the host the Host select names as the operator edits the draft,
+   * before any submit. The page's live tail card loads the SUBMITTED host's
+   * sources, so it needs a host picked in the form but not yet submitted told
+   * apart from no host at all: it then asks for the Search that loads this
+   * host's sources instead of claiming none is chosen.
+   */
+  onDraftHostIdChange?: (hostId: string) => void;
 }
 
 /* ============================================================================
@@ -209,7 +246,8 @@ function sameFilters(left: LogSearchFilters, right: LogSearchFilters): boolean {
     left.sourceId === right.sourceId &&
     left.level === right.level &&
     left.range === right.range &&
-    left.q === right.q
+    left.q === right.q &&
+    left.limit === right.limit
   );
 }
 
@@ -218,6 +256,21 @@ function parseLevelFilter(value: string): LogLevelFilter | null {
   for (const option of LOG_LEVEL_OPTIONS) {
     if (option.value === value) {
       return option.value;
+    }
+  }
+  return null;
+}
+
+/**
+ * The page size a select value names, or `null` for a value the form does not
+ * offer. The select carries every number as text, so the offered sizes are
+ * compared in that form rather than the value being coerced to a number: a
+ * value that is not one of them is refused instead of sent to `GET /logs`.
+ */
+function parsePageSize(value: string): LogPageSize | null {
+  for (const size of LOG_PAGE_SIZES) {
+    if (String(size) === value) {
+      return size;
     }
   }
   return null;
@@ -244,6 +297,35 @@ function resolveHostName(hostId: string, hostNames: ReadonlyMap<string, string>)
     return name;
   }
   return hostId.trim() === '' ? UNKNOWN : hostId;
+}
+
+/**
+ * The host a result row names: the resolved display name as a link to
+ * `/hosts/{id}` — the screen's "open the host" action (AAP 0.7.5) — except for
+ * a blank id, which names no host and stays inert text. A link rather than a row
+ * click handler because an anchor is natively focusable and answers Enter,
+ * which is this cell's keyboard path (AAP 0.6.5); `Link` comes from
+ * `react-router` — `react-router-dom` is not a dependency (plan 0.2.3). The
+ * wide Host column and the compact line's metadata row draw the same node,
+ * each passing the styles its own layout needs.
+ */
+function renderHost(
+  row: LogEntry,
+  hostNames: ReadonlyMap<string, string>,
+  linkStyle: CSSProperties,
+  textStyle: CSSProperties,
+): ReactElement {
+  const label = resolveHostName(row.host_id, hostNames);
+  // A blank id resolves to `unknown` and `/hosts/` names no host, so a row
+  // without one stays inert text instead of a link to nowhere.
+  if (row.host_id.trim() === '') {
+    return <span style={textStyle}>{label}</span>;
+  }
+  return (
+    <Link to={`/hosts/${encodeURIComponent(row.host_id)}`} style={linkStyle}>
+      {label}
+    </Link>
+  );
 }
 
 /** A row's source name, with a blank rendered as `unknown` rather than as nothing. */
@@ -432,6 +514,16 @@ const BODY_STYLE: CSSProperties = {
   minWidth: 0,
 };
 
+/**
+ * The box the results observer measures: rendered whether or not a table is in
+ * it, so the observer always has a live element to watch across the
+ * error-without-answer state, and `minWidth: 0` lets it shrink below the
+ * table's content width as a flex child of the card.
+ */
+const RESULTS_WRAPPER_STYLE: CSSProperties = {
+  minWidth: 0,
+};
+
 const FORM_STYLE: CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
@@ -440,12 +532,12 @@ const FORM_STYLE: CSSProperties = {
 };
 
 /**
- * The four select filters wrap onto as many columns as the panel holds: each
+ * The five select filters wrap onto as many columns as the panel holds: each
  * field asks for three spacing eighths (192px) and shrinks to its column, so a
  * narrow panel stacks them and a wide one lays them side by side without a
  * breakpoint of its own. The query field sits outside this grid on its own
- * full-width row — spanning a track grid would have kept an empty fifth column
- * open on the right of these four.
+ * full-width row — spanning a track grid would have kept an empty sixth column
+ * open on the right of these five.
  *
  * `alignItems: start` is what keeps the controls aligned: a field carrying a
  * hint (Source, once a host is chosen) is taller than its neighbours, and
@@ -561,6 +653,62 @@ const MESSAGE_CELL_STYLE: CSSProperties = {
 };
 
 /**
+ * One line of the compact results table: the metadata row above the message,
+ * one spacing step apart. Below the breakpoint the five columns cannot all fit
+ * a phone-width card, so each line stacks and the message takes the full cell
+ * width instead of sitting off-screen behind a horizontal scroll. `minWidth: 0`
+ * lets the stack shrink to the card's content width rather than to its widest
+ * unbreakable child.
+ */
+const COMPACT_LINE_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[1],
+  minWidth: 0,
+};
+
+/**
+ * The metadata of a compact line — time, host, source and level badge. It wraps
+ * onto as many rows as the card needs rather than widening the table, which is
+ * what keeps every part of a line on screen at 375px.
+ */
+const COMPACT_META_STYLE: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'center',
+  gap: space[2],
+  minWidth: 0,
+};
+
+/** A compact line's message: the wide cell's monospace clamp, on a row of its own. */
+const COMPACT_MESSAGE_STYLE: CSSProperties = {
+  ...MESSAGE_CELL_STYLE,
+  minWidth: 0,
+};
+
+/**
+ * The host link and the inert host text inside a compact metadata row: the wide
+ * styles' wrapping, and able to shrink rather than widen the row.
+ */
+const COMPACT_HOST_LINK_STYLE: CSSProperties = {
+  ...HOST_LINK_STYLE,
+  minWidth: 0,
+  maxWidth: '100%',
+};
+
+const COMPACT_HOST_TEXT_STYLE: CSSProperties = {
+  ...HOST_CELL_STYLE,
+  minWidth: 0,
+  maxWidth: '100%',
+};
+
+/** A compact line's source label, able to shrink and wrap inside the metadata row. */
+const COMPACT_SOURCE_STYLE: CSSProperties = {
+  ...SOURCE_CELL_STYLE,
+  minWidth: 0,
+};
+
+/**
  * Column widths as shares of the table. The message column takes whatever the
  * four fixed columns leave, which is where a log line belongs.
  */
@@ -570,6 +718,25 @@ const COLUMN_WIDTHS = {
   source: '14%',
   level: '10%',
 } as const;
+
+/**
+ * How tall the results well grows before it scrolls inside the table primitive.
+ * Nine steps of the spacing scale (576px) is the same bounded well the log
+ * viewer paints a stream in, so a 100-row page scrolls under a sticky header
+ * instead of stretching the document and pushing the Live tail card below it
+ * out of reach.
+ */
+const RESULTS_MAX_HEIGHT = `calc(${space[8]} * 9)`;
+
+/**
+ * Width, in px, below which the results table folds into one stacked column.
+ * Seven steps of the spacing scale (448px) is layout geometry derived from the
+ * token scale: it is the narrowest box in which the five columns plus their
+ * cell padding still leave the message readable, so a box narrower than that —
+ * the 279px a 375px viewport leaves inside the card — gets one full-width line
+ * instead of a MESSAGE column scrolled off-screen.
+ */
+export const LOG_RESULTS_COMPACT_BREAKPOINT_PX = spacePx[8] * 7;
 
 /* ============================================================================
  * LogSearch
@@ -596,6 +763,7 @@ export function LogSearch({
   canGoBack,
   onNextPage,
   onPreviousPage,
+  onDraftHostIdChange,
 }: LogSearchProps): ReactElement {
   const idPrefix = useId();
   const controlId = (field: string): string => `${idPrefix}-${field}`;
@@ -620,6 +788,52 @@ export function LogSearch({
     setDraft({ ...filters });
     setQueryError(undefined);
   }
+
+  /*
+   * The draft host is reported upward as the select changes, not only on
+   * submit: the page's live tail card loads the submitted host's sources, so it
+   * tells a host the operator has only just picked apart from no host at all
+   * and points at Search instead of claiming none is chosen. The effect runs on
+   * a host change and on a new callback identity, never on other draft fields.
+   */
+  useEffect(() => {
+    onDraftHostIdChange?.(draft.hostId);
+  }, [draft.hostId, onDraftHostIdChange]);
+
+  /*
+   * The width of the box the results table is drawn in, measured so a narrow
+   * card can fold the five columns into one stacked column. A `null` or zero
+   * width — the first paint before layout, a hidden panel, an environment with
+   * no ResizeObserver — stays on the wide table, so the compact layout appears
+   * only once a narrow box is actually known. The observer is disconnected on
+   * unmount and nothing else is left running.
+   */
+  const resultsRef = useRef<HTMLDivElement | null>(null);
+  const [resultsWidth, setResultsWidth] = useState<number | null>(null);
+
+  useEffect(() => {
+    const container = resultsRef.current;
+    if (container === null || typeof ResizeObserver === 'undefined') {
+      return undefined;
+    }
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (entry === undefined) {
+        return;
+      }
+      const { width } = entry.contentRect;
+      setResultsWidth((previous) => (previous === width ? previous : width));
+    });
+    observer.observe(container);
+    return () => {
+      observer.disconnect();
+    };
+  }, []);
+
+  const compactResults =
+    resultsWidth !== null &&
+    resultsWidth > 0 &&
+    resultsWidth < LOG_RESULTS_COMPACT_BREAKPOINT_PX;
 
   const hostNames = new Map<string, string>();
   for (const host of hosts) {
@@ -710,6 +924,14 @@ export function LogSearch({
     setDraft((current) => ({ ...current, range: nextRange }));
   };
 
+  const handlePageSizeChange = (event: ChangeEvent<HTMLSelectElement>): void => {
+    const nextPageSize = parsePageSize(event.target.value);
+    if (nextPageSize === null) {
+      return;
+    }
+    setDraft((current) => ({ ...current, limit: nextPageSize }));
+  };
+
   const handleQueryChange = (event: ChangeEvent<HTMLInputElement>): void => {
     const nextQuery = event.target.value;
     setDraft((current) => ({ ...current, q: nextQuery }));
@@ -734,7 +956,12 @@ export function LogSearch({
     onPreviousPage();
   };
 
-  const columns: TableColumn<LogEntry>[] = [
+  /*
+   * The five-column table drawn whenever the results box is wide enough for it:
+   * time, host, source, level and the message taking whatever the four fixed
+   * columns leave.
+   */
+  const wideColumns: TableColumn<LogEntry>[] = [
     {
       key: 'ts',
       header: 'Time',
@@ -749,24 +976,7 @@ export function LogSearch({
       key: 'host',
       header: 'Host',
       width: COLUMN_WIDTHS.host,
-      // A link rather than a row click handler: an anchor is natively focusable
-      // and answers Enter, which is this column's keyboard path (AAP 0.6.5), and
-      // it is how a search result reaches the host it names (AAP 0.7.5 "open
-      // the host"). `Link` comes from `react-router` — `react-router-dom` is not
-      // a dependency (plan 0.2.3).
-      render: (row) => {
-        const label = resolveHostName(row.host_id, hostNames);
-        // A blank id resolves to `unknown` and `/hosts/` names no host, so a row
-        // without one stays inert text instead of a link to nowhere.
-        if (row.host_id.trim() === '') {
-          return <span style={HOST_CELL_STYLE}>{label}</span>;
-        }
-        return (
-          <Link to={`/hosts/${encodeURIComponent(row.host_id)}`} style={HOST_LINK_STYLE}>
-            {label}
-          </Link>
-        );
-      },
+      render: (row) => renderHost(row, hostNames, HOST_LINK_STYLE, HOST_CELL_STYLE),
     },
     {
       key: 'source',
@@ -790,6 +1000,37 @@ export function LogSearch({
       ),
     },
   ];
+
+  /*
+   * The one-column table for a box narrower than the breakpoint: each line is a
+   * metadata row (time, host, source, level) above its message, so the message
+   * is never scrolled off-screen and a host name never breaks over three lines
+   * in a column of its own. The caption and rowKey are the wide table's, so the
+   * table keeps its accessible name and its row identity across the switch.
+   */
+  const compactColumns: TableColumn<LogEntry>[] = [
+    {
+      key: 'line',
+      header: 'Log line',
+      render: (row) => (
+        <span style={COMPACT_LINE_STYLE}>
+          <span style={COMPACT_META_STYLE}>
+            <time dateTime={row.ts} title={row.ts} style={TIME_CELL_STYLE}>
+              {formatLogTime(row.ts)}
+            </time>
+            {renderHost(row, hostNames, COMPACT_HOST_LINK_STYLE, COMPACT_HOST_TEXT_STYLE)}
+            <span style={COMPACT_SOURCE_STYLE}>{sourceLabel(row.source)}</span>
+            <StatusBadge tone={logLevelTone(row.level)} label={levelLabel(row.level)} />
+          </span>
+          <span title={row.message} style={COMPACT_MESSAGE_STYLE}>
+            {row.message}
+          </span>
+        </span>
+      ),
+    },
+  ];
+
+  const columns: TableColumn<LogEntry>[] = compactResults ? compactColumns : wideColumns;
 
   const hostSummary =
     counts.hosts.length === 0 ? '' : `In this page: ${describeCounts(counts.hosts)}`;
@@ -873,6 +1114,28 @@ export function LogSearch({
                 {RANGE_OPTIONS.map((option) => (
                   <option key={option.value} value={option.value}>
                     {option.label}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+
+            {/*
+              A draft field like the others: the chosen size travels with the
+              submit, so a search is still one explicit request (AAP 0.4.5 puts
+              log search on demand) and changing it never refetches under the
+              operator. The options are the API's own 1-500 range, so a larger
+              page is fetched in one request instead of five.
+            */}
+            <Field label="Page size" htmlFor={controlId('limit')}>
+              <Select
+                id={controlId('limit')}
+                name="limit"
+                value={String(draft.limit)}
+                onChange={handlePageSizeChange}
+              >
+                {LOG_PAGE_SIZES.map((size) => (
+                  <option key={size} value={String(size)}>
+                    {lineCountLabel(size)}
                   </option>
                 ))}
               </Select>
@@ -961,16 +1224,24 @@ export function LogSearch({
           </div>
         ) : null}
 
-        {showTable ? (
-          <Table<LogEntry>
-            columns={columns}
-            rows={items}
-            rowKey={(row) => logLineKey(row.ts, row.id)}
-            loading={result === null && searching}
-            empty={result === null ? MESSAGE_IDLE : MESSAGE_EMPTY_RESULT}
-            caption="Log search results"
-          />
-        ) : null}
+        {/*
+          The observer's element is rendered whether or not a table is in it,
+          so the measurement survives the error-without-answer state; the table
+          itself is the same primitive in both layouts, only its columns change.
+        */}
+        <div ref={resultsRef} style={RESULTS_WRAPPER_STYLE}>
+          {showTable ? (
+            <Table<LogEntry>
+              columns={columns}
+              rows={items}
+              rowKey={(row) => logLineKey(row.ts, row.id)}
+              loading={result === null && searching}
+              empty={result === null ? MESSAGE_IDLE : MESSAGE_EMPTY_RESULT}
+              caption="Log search results"
+              maxHeight={RESULTS_MAX_HEIGHT}
+            />
+          ) : null}
+        </div>
       </div>
     </Card>
   );

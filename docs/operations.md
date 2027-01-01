@@ -66,7 +66,7 @@ task that finds a missing bucket or task is re-ensured from the same definitions
 | `host_status_events` | 400 days | Closed intervals (`ended_at IS NOT NULL`), measured from `ended_at`: an interval is kept until 400 days after it closed, because the SLA report reads the intervals overlapping its window and a long-lived interval that closed inside the window must survive; an open interval is the host's current state |
 | `notification_deliveries` | 30 days | Rows stamped with `sent_at`; a row with a NULL `sent_at` ages out with its instance at 400 days |
 | `notification_state` | 30 days | Rows stamped with `last_sent_at`; a dedup row older than the window can no longer suppress anything, and a NULL row ages out with its instance |
-| `services_health_events` | 30 days | The whole table |
+| `services_health_events` | 30 days | Older transitions only: the newest event of every service is kept at any age because it carries the service's current status, which `GET /services` reads from that row alone |
 | `job_runs` | 30 days | The whole table, including the retention worker's own progress rows |
 | `host_actions` | 180 days | The whole table |
 | `deployments` | 180 days | Every row except the latest successful deployment of each host and target, which is kept at any age because it is the rollback target |
@@ -668,13 +668,15 @@ reports the outage through `/healthz`.
 **Behaviour.** The topology snapshot is derived, memory-only state: the `topology` job
 rebuilds it every 30 s from the inventories the hosts' reports carry and the `hosts` rows.
 A failed refresh keeps the previous snapshot and `GET /api/v1/topology` reports
-`stale: true` rather than an empty graph. Right after a backend restart the graph is empty
-until hosts report again and the next refresh tick runs — up to one report interval plus
-one 30 s tick.
+`stale: true` rather than an empty graph. Right after a backend restart the hosts appear
+with their nodes marked `stale` and empty ports until they report again, and
+`GET /api/v1/topology` answers `stale: true` until every reporting host's inventory has
+arrived — up to one report interval plus one 30 s tick. The `topology` job records no
+failure for that window: those ticks succeeded.
 
-**Action.** If `stale` stays true, read the `topology` job's `last_error` (usually
-PostgreSQL). An empty graph right after a restart is expected and fills in once the hosts
-have reported and a refresh tick has run.
+**Action.** If `stale` persists, or the `topology` job's `last_error` is raised (usually
+PostgreSQL), the refresh itself is failing. A `stale: true` right after a restart is
+expected and clears once the hosts have reported and a refresh tick has run.
 
 ### What a control-plane restart loses and keeps
 
@@ -1046,7 +1048,7 @@ thresholds, breach counts and targets through the rule API.
 | Terminal session | 2 concurrent sessions per host; 15-minute idle timeout; hard maximum 8 hours by default, configurable through `FLEETVIEW_PTY_MAX_SESSION_SECONDS` (60–604800 s); orphaned PTY reaped 30 s after pings stop; geometry 20–500 columns × 5–200 rows | `backend/app/services/actions.py` |
 | Log tail stream | 500 ms batching window, at most 200 lines per frame | `backend/app/services/logs.py` |
 | Notification delivery | a 100-job queue per channel; 3 attempts; 10 s per attempt; backoff 1 s / 2 s / 4 s; circuit breaker 5 failures for 60 s; Slack posts serialised | `backend/app/services/notifications.py` |
-| List pages | `GET /api/v1/alerts` returns at most 2,000 rows; `GET /api/v1/logs` clamps the page size to 1–500 rows and to at most 4 MiB of message text (`MAX_PAGE_MESSAGE_BYTES`), always keeping the first row so a page makes progress, and pages with `cursor` — so the largest legal log page carries about 4 MiB of message text, plus its JSON framing | `backend/app/services/alerting.py`, `backend/app/services/logs.py` |
+| List pages | `GET /api/v1/alerts` returns at most 2,000 rows; `GET /api/v1/logs` refuses a page size outside 1–500 rows with `422` naming `limit`, bounds the page to at most 4 MiB of message text (`MAX_PAGE_MESSAGE_BYTES`), always keeping the first row so a page makes progress, and pages with `cursor` — so the largest legal log page carries about 4 MiB of message text, plus its JSON framing | `backend/app/services/alerting.py`, `backend/app/services/logs.py`, `backend/app/api/routes_logs.py` |
 | Retention | the windows in `## Retention windows` | bucket configuration, `backend/app/workers/retention.py` |
 | Topology inventory cache | one trimmed projection per host for at most 1,000 hosts, process-local: the interface addresses, the exposed TCP listening ports, the established connections and the log-source sizes only — the reported processes, units, containers and the rest of the inventory block are dropped at ingest; the address-parse memo holds at most 8,192 entries | `backend/app/services/topology.py` |
 
@@ -1142,6 +1144,7 @@ linear chain:
 | `0009` | `0009_host_alive_metric.py` | widens `ck_alert_rules_metric_allowed` to admit the system-owned `host.alive` metric the synthetic `host_down` alert rule is stored under |
 | `0010` | `0010_host_status_events_ended_at.py` | the partial `ix_host_status_events_ended_at` on `host_status_events (ended_at) WHERE ended_at IS NOT NULL`, which the `host_status_events` retention delete now reads by |
 | `0011` | `0011_alert_event_and_delivery_indexes.py` | `ix_alert_events_instance_id` and `ix_alert_events_event_type` on `alert_events`, plus `ix_notification_deliveries_instance_id` on `notification_deliveries`: the `instance_id` indexes the `alert_instances` retention cascade deletes by and the SLA report's per-instance firing probe reads by |
+| `0012` | `0012_log_level_index.py` | `ix_log_entries_level_ts_id` on `log_entries (level, ts DESC, id DESC)`: the level-filtered log search reads the matching level's rows in page order instead of scanning every row of the day partition and filtering the level out |
 
 A change to either table is a new Alembic migration — editing a model without a
 matching revision (or a revision without the matching model) is caught by

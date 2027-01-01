@@ -218,6 +218,14 @@ function trendLabel(hostName: string): string {
   return `CPU last hour for ${hostName}`;
 }
 
+/**
+ * How long a case waits for a deferred chart to arrive. `Sparkline` mounts
+ * after an idle turn and a dynamic import of its chunk, which on a loaded
+ * machine takes longer than the 1 s `findBy*` default rather than longer than
+ * the component takes in a browser.
+ */
+const CHUNK_LOAD_TIMEOUT_MS = 10_000;
+
 /** The texts of the table's column headers, in render order. */
 function headerLabels(container: HTMLElement): (string | null)[] {
   return Array.from(container.querySelectorAll<HTMLElement>('thead th')).map(
@@ -231,7 +239,7 @@ function bodyRows(container: HTMLElement): HTMLElement[] {
 }
 
 describe('HostTable trend sparkline (AAP 0.6.2)', () => {
-  it('renders the sparkline in a host row and the placeholder in a row without a series', () => {
+  it('renders the sparkline in a host row and the placeholder in a row without a series', async () => {
     const trends = new Map<string, SeriesPoint[]>([['a', [...CPU_TREND]]]);
     const { container } = renderWithProviders(
       <HostTable hosts={[host('a', 0), host('b', 0)]} trends={trends} />,
@@ -254,8 +262,16 @@ describe('HostTable trend sparkline (AAP 0.6.2)', () => {
     }
 
     // Recharts draws little in jsdom; the accessible surface Sparkline always
-    // renders is the wrapper image named for the host.
-    expect(within(withSeries).getByRole('img', { name: trendLabel('host-a') })).toBeInTheDocument();
+    // renders is the wrapper image named for the host. The chart mounts once the
+    // browser is idle and its chunk has arrived, so the row is waited for — with
+    // a budget that covers the chunk's own load, not just a re-render.
+    expect(
+      await within(withSeries).findByRole(
+        'img',
+        { name: trendLabel('host-a') },
+        { timeout: CHUNK_LOAD_TIMEOUT_MS },
+      ),
+    ).toBeInTheDocument();
     expect(within(withSeries).queryByTitle(NO_TREND_TITLE)).toBeNull();
 
     // A host with no series entry gets the "nothing to show here" placeholder,
@@ -267,7 +283,7 @@ describe('HostTable trend sparkline (AAP 0.6.2)', () => {
     expect(placeholder.getAttribute('aria-hidden')).toBe('true');
   });
 
-  it.each(UNDRAWABLE_CASES)('shows Sparkline\'s no data state for $name', ({ series }) => {
+  it.each(UNDRAWABLE_CASES)('shows Sparkline\'s no data state for $name', async ({ series }) => {
     const trends = new Map<string, SeriesPoint[]>([['a', series]]);
     const { container } = renderWithProviders(
       <HostTable hosts={[host('a', 0)]} trends={trends} />,
@@ -278,8 +294,13 @@ describe('HostTable trend sparkline (AAP 0.6.2)', () => {
     }
 
     // Under two usable samples Sparkline renders a labelled group holding its
-    // `no data` state message instead of an empty axis (AAP 0.7.5).
-    const group = within(row).getByRole('group', { name: trendLabel('host-a') });
+    // `no data` state message instead of an empty axis (AAP 0.7.5). The chart
+    // mounts once the browser is idle and its chunk has arrived.
+    const group = await within(row).findByRole(
+      'group',
+      { name: trendLabel('host-a') },
+      { timeout: CHUNK_LOAD_TIMEOUT_MS },
+    );
     expect(group).toHaveTextContent('no data');
     expect(within(row).queryByRole('img')).toBeNull();
   });

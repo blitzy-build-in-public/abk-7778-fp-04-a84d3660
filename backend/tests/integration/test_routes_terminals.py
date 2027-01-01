@@ -339,6 +339,37 @@ async def test_opening_a_session_on_an_unknown_host_is_not_found(
     assert await _stored_rows(db_session) == []
 
 
+async def test_opening_a_session_on_a_malformed_host_id_is_422_invalid_host_id(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    host: Any,
+    operator_headers: dict[str, str],
+    fake_registry: Any,
+) -> None:
+    """A path id that is not a 26-character uppercase ULID is ``422 invalid_host_id``.
+
+    One malformed identifier has one validation semantic on every route (plan 0.7.2): the
+    same refusal a malformed ``host_ids`` selection gives, with the fixed message and no echo
+    of the rejected text. No session row and no agent frame is written.
+    """
+    fake_registry.register(host.id)
+    malformed = "not-an-ulid"
+
+    response = await _open_session(client, malformed, operator_headers)
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": {
+            "code": "invalid_host_id",
+            "message": "host_id must be a 26-character uppercase ULID",
+            "details": {},
+        }
+    }
+    assert malformed not in response.text
+    assert await _stored_rows(db_session) == []
+    assert fake_registry.sent == []
+
+
 # ------------------------------------------------------------------------ socket relay
 
 

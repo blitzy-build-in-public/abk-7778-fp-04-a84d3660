@@ -38,13 +38,19 @@ parameter here.
 What ``stale`` means
 --------------------
 ``stale`` on the response is true when the last rebuild failed, so the previous
-in-memory snapshot is still being served, or when the snapshot is older than three
-refresh cadences — 90 seconds — because a worker that stopped must not leave a graph
-that presents itself as current. The screen says the graph is old instead of drawing an
-empty fleet: an unreachable database is "we do not know right now", not "there are no
-hosts" (plan 0.7.4, plan 0.7.5). A node carries its own ``stale`` for a different
-reason: a host that stopped reporting keeps its last known ports on the graph, marked,
-rather than disappearing from it (plan 0.4.8 feature 8).
+in-memory snapshot is still being served, when the snapshot is missing the inventory of
+a host that is reporting, or when the snapshot is older than three refresh cadences —
+90 seconds — because a worker that stopped must not leave a graph that presents itself
+as current. The middle case is the window right after a backend restart: the inventory
+cache is memory-only (plan 0.4.4 keeps no topology table), so until each reporting
+host's next report lands the empty ports and links are not yet the fleet's truth. The
+screen says the graph is old instead of drawing an empty fleet: an unreachable database
+is "we do not know right now", not "there are no hosts" (plan 0.7.4, plan 0.7.5). A
+node carries its own ``stale`` for a different reason: a host that stopped reporting
+keeps its last known ports on the graph, marked, rather than disappearing from it, and
+a reporting host whose inventory this process has not received yet is marked the same
+way so its empty port list reads as "not yet received" rather than "no open ports"
+(plan 0.4.8 feature 8).
 
 Refusals and empty answers
 --------------------------
@@ -110,10 +116,14 @@ async def read_topology(
 
     The answer is ``app.services.topology``'s snapshot as it stands: the nodes, the
     established-connection edges between them, the instant the snapshot was last
-    rebuilt in ``generated_at``, and ``stale`` when that rebuild failed or the snapshot
-    is older than three refresh cadences. Nothing is filtered, re-derived or cached
-    here — ``include_external=false`` is passed through to that module, which drops the
-    external leaves and every edge touching one. A fleet that has not reported yet
-    answers ``200`` with an empty ``nodes`` list and ``stale`` false.
+    rebuilt in ``generated_at``, and ``stale`` when that rebuild failed, when the
+    snapshot lacks the inventory of a host that is reporting — the window right after a
+    restart, until that host reports again — or when the snapshot is older than three
+    refresh cadences. Nothing is filtered, re-derived or cached here —
+    ``include_external=false`` is passed through to that module, which drops the
+    external leaves and every edge touching one, and a host whose inventory has not
+    arrived yet carries its own ``stale`` marker so its empty port list is not read as
+    "no open ports". A fleet that has not reported yet answers ``200`` with an empty
+    ``nodes`` list and ``stale`` false.
     """
     return await topology.snapshot(session, include_external=include_external)

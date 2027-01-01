@@ -186,7 +186,7 @@ agent/                  Go data-plane agent (module github.com/fleetview/fleetvi
 backend/                FastAPI control plane (one uvicorn process)
   app/                  main.py, settings.py, cli.py; db/, influx/, api/, agent_hub/,
                         services/, workers/, security/, schemas/
-  alembic/              Schema migrations (versions/0001 .. 0011)
+  alembic/              Schema migrations (versions/0001 .. 0012)
   tests/                unit/ and integration/ suites
   Dockerfile            Node build stage for the SPA, Python 3.12 runtime
   pyproject.toml        ruff, mypy, pytest and coverage configuration
@@ -220,7 +220,7 @@ Makefile                up, down, seed, verify, agent, test, lint, fmt
 | InfluxDB `fleetview_1h` | 730 days, 7-day shards | the bucket; filled by the `5m_to_1h` Flux task every hour |
 | PostgreSQL `log_entries` | 14 days by default (`FLEETVIEW_LOG_RETENTION_DAYS`, 1–3650) | hourly whole-day partition drops, never row deletes |
 | PostgreSQL `alert_instances`, `alert_events`, `host_status_events` | 400 days | the hourly retention worker, in bounded batches |
-| PostgreSQL `notification_deliveries`, `notification_state`, `services_health_events`, `job_runs` | 30 days | the hourly retention worker |
+| PostgreSQL `notification_deliveries`, `notification_state`, `services_health_events`, `job_runs` | 30 days; the newest health event of every service is kept at any age because it carries the service's current status | the hourly retention worker |
 | PostgreSQL `host_actions`, `deployments` | 180 days; the latest successful deployment per host and target is kept at any age because it is the rollback target | the hourly retention worker |
 | PostgreSQL configuration: users, sessions, hosts, host tokens, labels, log sources, deployment targets, service checks, alert rules and overrides, rule state, discovered services | never expires | stated with no window in the retention worker |
 

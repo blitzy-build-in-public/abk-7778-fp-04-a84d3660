@@ -138,7 +138,6 @@ CPU_FIVE_MINUTES_QUERY = (
     '    |> filter(fn: (r) => r._measurement == "cpu")\n'
     f'    |> filter(fn: (r) => r.host_id == "{HOST_ID}")\n'
     '    |> filter(fn: (r) => r.cpu == "cpu-total")\n'
-    "    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n"
     '    |> keep(columns: ["_time", "_value", "_field", "host_id", "cpu"])\n'
     '    |> sort(columns: ["_time"])'
 )
@@ -148,7 +147,6 @@ CPU_ONE_HOUR_QUERY = (
     '    |> filter(fn: (r) => r._measurement == "cpu")\n'
     f'    |> filter(fn: (r) => r.host_id == "{HOST_ID}")\n'
     '    |> filter(fn: (r) => r.cpu == "cpu-total")\n'
-    "    |> aggregateWindow(every: 1h, fn: mean, createEmpty: false)\n"
     '    |> keep(columns: ["_time", "_value", "_field", "host_id", "cpu"])\n'
     '    |> sort(columns: ["_time"])'
 )
@@ -639,30 +637,25 @@ def test_parse_window_refuses_an_empty_or_inverted_window(frm: str, to: str) -> 
 
 
 @pytest.mark.parametrize(
-    ("resolution", "expected", "aggregate"),
+    ("resolution", "expected"),
     [
-        pytest.param(Resolution.raw, CPU_RAW_QUERY, None, id="raw"),
-        pytest.param(
-            Resolution.five_minutes,
-            CPU_FIVE_MINUTES_QUERY,
-            "aggregateWindow(every: 5m, fn: mean, createEmpty: false)",
-            id="five-minutes",
-        ),
-        pytest.param(
-            Resolution.one_hour,
-            CPU_ONE_HOUR_QUERY,
-            "aggregateWindow(every: 1h, fn: mean, createEmpty: false)",
-            id="one-hour",
-        ),
+        pytest.param(Resolution.raw, CPU_RAW_QUERY, id="raw"),
+        pytest.param(Resolution.five_minutes, CPU_FIVE_MINUTES_QUERY, id="five-minutes"),
+        pytest.param(Resolution.one_hour, CPU_ONE_HOUR_QUERY, id="one-hour"),
     ],
 )
 def test_metric_query_renders_the_cpu_pipeline_byte_for_byte(
     monkeypatch: pytest.MonkeyPatch,
     resolution: Resolution,
     expected: str,
-    aggregate: str | None,
 ) -> None:
-    """Assertion 5: the cpu pipeline in stage order, aggregating only on a rollup bucket."""
+    """Assertion 5: the cpu pipeline in stage order, aggregating at no resolution.
+
+    The raw bucket already holds one point per report interval and each rollup bucket
+    holds one already-aggregated point per window; ``aggregateWindow`` on a rollup read
+    would re-window those stored points on the epoch grid and relabel each to the next
+    window's stop.
+    """
     _patch_buckets(monkeypatch, BUCKETS)
 
     rendered = metric_query("cpu", HOST_ID, NOW - timedelta(hours=3), NOW, resolution)
@@ -674,11 +667,7 @@ def test_metric_query_renders_the_cpu_pipeline_byte_for_byte(
     assert 'r.cpu == "cpu-total"' in rendered
     assert 'keep(columns: ["_time", "_value", "_field", "host_id", "cpu"])' in rendered
     assert 'sort(columns: ["_time"])' in rendered
-    if aggregate is None:
-        assert "aggregateWindow" not in rendered
-    else:
-        assert aggregate in rendered
-        assert rendered.count("aggregateWindow(") == 1
+    assert "aggregateWindow" not in rendered
     positions = [
         rendered.index('r._measurement == "cpu"'),
         rendered.index(f'r.host_id == "{HOST_ID}"'),

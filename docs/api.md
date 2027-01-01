@@ -75,7 +75,10 @@ user or another resource closes it with `4403`.
 
 - **Host ids are ULIDs**: 26 uppercase Crockford base32 characters matching
   `^[0-9A-HJKMNP-TV-Z]{26}$`, time-ordered (48-bit millisecond timestamp then 80 random
-  bits). `hosts.id` and every `host_id` in a payload use this spelling.
+  bits). `hosts.id` and every `host_id` in a payload use this spelling. A host id that is
+  not a ULID is refused `422 invalid_host_id` whether it arrives as a path parameter or in
+  the `host_ids` query selection, with a fixed message that never echoes the rejected
+  text; a well-formed id that names no host is `404 not_found`.
 - **Timestamps are UTC**: ISO-8601 with an explicit offset (`UtcDatetime`). A naive value
   is rejected on input; any other offset is normalised to UTC, which is how instants are
   stored and emitted.
@@ -112,9 +115,11 @@ page, and must be passed back verbatim.
 ```
 
 `detail` is a short operator-facing text (`"connection refused"`, `"storage_unavailable"`,
-`"3 connected"`) and never a DSN, URL or credential. The one difference between the two
-surfaces is the `workers.jobs` list, which only the authenticated
-`GET /api/v1/system/health` publishes.
+`"3 connected"`) and never a DSN, URL or credential. The two surfaces differ in what they
+withhold from the unauthenticated probe: the `workers.jobs` list is published only by the
+authenticated `GET /api/v1/system/health`, and so is the connected-channel count the
+`agent_channels.detail` carries — `GET /healthz` reports that component's `ok` with
+`detail` `null` or the fixed `"channel sweep failed"` sentence and sends no counter.
 
 ### Rate limits
 
@@ -278,7 +283,7 @@ accepted again once the host is re-enabled.
 |---|---|---|
 | `database` | `HealthComponent` | PostgreSQL reachability (`app.db.session.check_database`) |
 | `influx` | `HealthComponent` | Time-series reachability; `ok=false` with `detail="storage_unavailable"` when the store is unreachable or a bucket or rollup task could not be ensured |
-| `agent_channels` | `HealthComponent` | Control-channel registry; `detail` carries a count such as `"3 connected"`, and `ok` is `false` with `detail` `"<n> connected; channel sweep failed"` when the registry's last `agent_channels` sweep job failed |
+| `agent_channels` | `HealthComponent` | Control-channel registry; on this authenticated surface `detail` carries a count such as `"3 connected"`, and `ok` is `false` with `detail` `"<n> connected; channel sweep failed"` when the registry's last `agent_channels` sweep job failed. The unauthenticated `GET /healthz` withholds the count: `detail` is `null` while healthy and `"channel sweep failed"` when the sweep failed |
 | `workers` | `WorkersHealth` | The background jobs — see below |
 | `static_bundle` | `HealthComponent` | Whether the built dashboard bundle was found at the path the backend serves it from (`backend/app/static_bundle.py`) — see [Member provenance](#member-provenance) |
 
@@ -413,9 +418,11 @@ are never logged.
 `GET /api/v1/logs` answers a `Paginated[LogEntryRead]` page — `{items, next_cursor}`. A
 row is `{id, ts, host_id, source, level, message}`: `id` is the bigint identity column as
 a JSON number, `source` the source **name**, `level` one of `debug`, `info`, `warn`,
-`error`, and `message` capped at 64 KiB. Rows are ordered `ts DESC, id DESC`; `limit`
-is clamped to 1–500 rows and `cursor` is the opaque `(ts, id)` of the previous page's last
-row.
+`error`, and `message` capped at 64 KiB. Rows are ordered `ts DESC, id DESC`; `limit` is
+the page size in rows, default 100 and confined by the query parameter to 1–500
+(`app.services.logs.MIN_LIMIT` and `app.services.logs.MAX_LIMIT`), so a value outside that
+range or a non-integer answers `422 validation_error` naming `limit`; `cursor` is the opaque
+`(ts, id)` of the previous page's last row.
 
 A page is bounded in message bytes as well as in rows: it keeps the longest in-order
 prefix of the fetched rows whose messages total at most
@@ -577,7 +584,13 @@ is written when the breach count promotes it to
 | `process` | string \| null | The process name the catalogue match resolved to — the report's process table first, else the owner of its listening socket, `null` when the host named neither; not a stored column — see [Member provenance](#member-provenance) |
 
 `status` is repeated at the `ServiceWithStatus` level from the service's latest health
-event, and `last_check` is that event's `created_at` (`null` before the first probe).
+event. `last_check` is when discovery last evaluated the service: the backend receipt time
+of the host's latest accepted report (`hosts.last_report_at`), which the list read joins in
+beside the host name and which every accepted report advances, because each accepted report
+re-checks every service the host has. Health events are written only on a status change, so
+the latest event's `created_at` would stay at discovery time for a service that stays
+healthy; it is the fallback for a row whose host carries no report yet, and `last_check` is
+`null` before the first probe.
 `GET /api/v1/services/{id}/health` answers `ServiceHealthResponse` `{events}` where each
 event (`ServiceHealthEventRead`, TS `ServiceHealthEvent`) is `{status, latency_ms, detail,
 created_at}` — one row per status transition, so a service that stayed `ok` for a week has
@@ -621,15 +634,20 @@ TS `TopologySnapshot`) — `{nodes, links, generated_at, stale}`:
   `<address>:<port>`; `status` is the host's `HostStatus` spelling for a host node and
   `null` for an external leaf; `ports` is the numeric listening ports the node exposes; a
   node's `stale` marks a host that stopped reporting, whose last known ports are kept and
-  drawn with a staleness marker.
+  drawn with a staleness marker, and also a host that is reporting but whose inventory
+  this backend process has not received yet (a restart empties the memory-only cache),
+  whose empty port list therefore means "not yet known" rather than "no open ports".
 - `links` is a list of `TopologyLink` `{source, target, ports, established_count}` — node
   ids from the same snapshot, the remote ports observed, and how many established
   connections collapsed into the edge.
 - `generated_at` is when the in-memory snapshot was last rebuilt (the
   `backend/app/workers/topology_worker.py` refresh runs every 30 s) and `stale` is the
   `TopologyResponse.stale` member declared in `backend/app/schemas/topology.py` — see
-  [Member provenance](#member-provenance). An empty `nodes` list with `stale=false` is
-  the legitimate answer for a fleet that has not reported yet.
+  [Member provenance](#member-provenance). It is `true` when the last rebuild failed and
+  the previous snapshot is still being served, when the snapshot is more than three
+  refresh cadences old, and while a reporting host's inventory has not arrived in this
+  process yet; an empty `nodes` list with `stale=false` is the legitimate answer for a
+  fleet that has not reported yet.
 
 ### Deployments
 
@@ -750,7 +768,12 @@ is bounded by that timeline's own ceiling: for a report window at most 180 days 
 array is exactly what `GET /api/v1/incidents` answers for the same window, and a wider
 report carries the timeline of its newest 180 days only — the span every timeline source
 is retained for (`docs/operations.md`) — while `per_host` and `fleet` availability,
-`incident_count` and `incident_downtime_seconds` cover the whole 400-day window.
+`incident_count` and `incident_downtime_seconds` cover the whole 400-day window. A
+`host_ids` selection names at most 500 distinct hosts — the ceiling
+`app.services.sla.MAX_SELECTED_HOSTS` holds, applied to the repeated query key at the
+route and to the selection after duplicates collapse — and a wider one is
+`422 validation_error` with `details: {"max_selected_hosts": 500}`, so an over-wide list
+is refused as a bad request rather than allowed to fail the host query.
 
 An incident row (`GET /api/v1/incidents` and `SlaReportResponse.incidents`) is
 `IncidentRead` (`app.schemas.reports.IncidentRead`; TS `Incident`):
@@ -833,7 +856,7 @@ stated below (`IncidentRead.host_name` with its computed `host` mirror).
 | 6 | `ServiceRead.ports` | `integer[]` (each a listening port, 0–65535, as the report's `ListeningPort.port` validates it), default `[]` | `app.schemas.services.ServiceRead` · TS `Service` | The listening sockets the agent reported for the service, taken from the report's `listening_ports` inventory (`backend/app/schemas/agent.py`); not a stored column, because a stored copy would outlive the process that held the socket |
 | 7 | `SlaReportResponse.window` | required closed `SlaWindow` `{from, to}` of `UtcDatetime` | `app.schemas.reports.SlaWindow` · TS `SlaWindow` | Echoes the window exactly as the server resolved it, so a relative request is answered with concrete instants the client can display and re-request; a report that named no window is rejected rather than serialised as an empty object |
 | 8 | `SlaReportResponse.target` | number, default `99.9` | `app.schemas.reports.SlaReportResponse` · TS `SlaReportResponse` | Echoes the `target` the request named (the endpoint's own query parameter); `hosts_below_target` and each host row's `meets_target` are judged against it |
-| 9 | `TopologyResponse.stale` | boolean, default `false` | `app.schemas.topology.TopologyResponse` · TS `TopologySnapshot` | True when the 30-second refresh (`backend/app/workers/topology_worker.py`) failed and the previous in-memory snapshot is being served, so the screen says so instead of showing an empty fleet. Distinct from `TopologyNode.stale`, which marks one host that stopped reporting |
+| 9 | `TopologyResponse.stale` | boolean, default `false` | `app.schemas.topology.TopologyResponse` · TS `TopologySnapshot` | True when the 30-second refresh (`backend/app/workers/topology_worker.py`) failed and the previous in-memory snapshot is being served, when the snapshot is older than three refresh cadences, and while a reporting host (`up` or `degraded`, with a `last_report_at`) has no inventory in this process yet — right after a restart the memory-only cache is empty until the hosts report again, so the screen says so instead of showing an empty fleet. Distinct from `TopologyNode.stale`, which marks one host that stopped reporting or whose own inventory has not arrived yet; an empty fleet whose hosts have never reported stays `stale=false` |
 | 10 | `WorkersHealth.jobs` | `WorkerStatus[]`, default `[]`; each `{job, last_run_at, last_error}` | `app.schemas.system.WorkersHealth` · TS `WorkersHealth` | Every background job's last outcome — the nine scheduled loops (`liveness`, `evaluation`, `topology`, `log_partitions`, `retention`, `influx_tasks`, `agent_channels`, `housekeeping`, `uptime_closer`), the two ingest stages (`ingest_evaluation`, `ingest_discovery`) and the `notifications` dispatcher job (`backend/app/workers/scheduler.py`) — so every job's failure is visible in `GET /api/v1/system/health`. The unauthenticated `GET /healthz` publishes the same component with `jobs: []`: its `ok` and `detail` still name a failing job, but no job's `last_error` is sent without a token. `workers.ok` is `false` whenever any job's `last_error` is set. For `notifications`, `last_error` is the dispatcher's detail sentence when its report is not `ok` and `last_run_at` is its most recent failure time; for an ingest stage it is the redacted text of its last savepoint failure, published for three minutes after that failure. The field is `job` on the wire; `name` is accepted as a validation alias |
 | 11 | `HostSummary.labels` | `Record<string, string>` | TS `HostSummary` · `models.py` `HostLabel` (`host_labels`) | `host_labels`, the only home for host labels (`backend/app/db/models.py`). The host scope selector, the label chips and the `?label=` filter all read this one table |
 | 12 | `HostSummary.agent_version` | `string \| null` | TS `HostSummary` · `models.py` `Host.agent_version` | `hosts.agent_version` (`backend/app/db/models.py`), reported in every agent report (`backend/app/schemas/agent.py`). Shows the agent build each host runs |
@@ -1193,6 +1216,10 @@ reachability separately. It answers `503` only when the database is unreachable,
 carries a DSN, credential or token in its `detail`. Its `workers` component reports `ok`
 and `detail` (the failing job names) and always sends `jobs: []`: the per-job list, whose
 `last_error` is exception text, is published only by the authenticated
-`GET /api/v1/system/health`. Both surfaces share one composition
-(`app.services.health`), including the bundle root cached once per app.
+`GET /api/v1/system/health`. Its `agent_channels` component reports the channel sweep's
+verdict with no counter in `detail` — `null` while the registry is healthy and the fixed
+`"channel sweep failed"` sentence when its last sweep failed; the connected count
+(`"3 connected"`) is published only by the authenticated `GET /api/v1/system/health`.
+Both surfaces share one composition (`app.services.health`), including the bundle root
+cached once per app.
 

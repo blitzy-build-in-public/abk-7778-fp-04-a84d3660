@@ -8,6 +8,11 @@ caller names, as ``{resolution, series: [{field, tag, points}]}``: the plan's
 that carries the InfluxDB field each series plots. The path parameter is spelled
 ``id``, the API's own spelling; its value is the ``host_id`` of ``hosts.id``.
 
+The id is gated by :func:`app.schemas.common.validated_host_id` before the row
+lookup or any query: a value that is not a 26-character uppercase ULID (plan
+0.7.2) answers ``422 invalid_host_id`` with a fixed message and no echo of the
+rejected text, while a well-formed id naming no host answers ``404 not_found``.
+
 Three decisions belong to the server, and none of them is a request parameter.
 
 * **Which bucket answers the window.** A window of at most six hours reads the
@@ -81,7 +86,6 @@ from datetime import UTC, datetime
 from typing import Final
 
 from fastapi import APIRouter, Query
-from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select
 
 from app.api.deps import SessionDep, ViewerDep
@@ -94,7 +98,7 @@ from app.influx.queries import (
     metric_query,
     parse_window,
 )
-from app.schemas.common import ULID, AppError, ErrorCode, ErrorEnvelope
+from app.schemas.common import AppError, ErrorCode, ErrorEnvelope, validated_host_id
 from app.schemas.metrics import (
     MetricFamily,
     MetricResolution,
@@ -115,10 +119,6 @@ _VALUE_COLUMN: Final[str] = "_value"
 _FIELD_COLUMN: Final[str] = "_field"
 _HOST_ID_COLUMN: Final[str] = "host_id"
 
-# One adapter for the ULID pattern, shared by every request: building it per
-# call would recompile the pattern on every chart read.
-_ULID_ADAPTER: TypeAdapter[str] = TypeAdapter(ULID)
-
 # The bucket each resolution answers with. `Resolution` is a `StrEnum` whose
 # values are already these three strings, so a member would validate against
 # `MetricResolution` and serialise without a lookup; the explicit map keeps the
@@ -136,22 +136,6 @@ router = APIRouter(prefix="/hosts", tags=["metrics"])
 def _host_not_found() -> AppError:
     """Return the single refusal for a host id that names no host."""
     return AppError(code=ErrorCode.not_found, message="host not found", status_code=404)
-
-
-def _validated_host_id(value: str) -> str:
-    """Return ``value`` when it can name a host, or raise ``not_found``.
-
-    ``hosts.id`` is a 26-character ULID, so an id of any other shape cannot name
-    a host and would raise a database error if it reached a comparison against
-    that column. It is answered with the same ``not_found`` as a well-formed id
-    that names nothing: from a caller's side both are "there is no host here",
-    and one answer cannot be used to probe which ids exist. The refused text is
-    not echoed — it is caller-supplied and its only fate would be a log line.
-    """
-    try:
-        return _ULID_ADAPTER.validate_python(value)
-    except ValidationError as error:
-        raise _host_not_found() from error
 
 
 def _record_values(record: object) -> Mapping[str, object]:
@@ -293,7 +277,7 @@ async def read_host_metrics(
     cannot be reached answers ``503 storage_unavailable`` and is never mistaken
     for a quiet host (plan 0.3.3).
     """
-    host_id = _validated_host_id(id)
+    host_id = validated_host_id(id)
     # The id column alone, not the entity: `Host.labels` is loaded with
     # `selectin`, so selecting the row would issue a second query for a
     # collection no chart reads.

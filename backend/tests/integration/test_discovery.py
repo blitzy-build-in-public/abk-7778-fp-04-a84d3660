@@ -3,11 +3,14 @@
 What is asserted here is the database's behaviour and this module's persistence
 contract, which no double can show: ``UNIQUE NULLS NOT DISTINCT (host_id,
 signature, unit)`` really collapsing a systemd-less host's reports into one row per
-service (the lookup uses ``IS NOT DISTINCT FROM``), one health event per status
-change and none per unchanged report, a service that stopped being marked ``down``
-once rather than per report, a ``service.health`` envelope published only on a
-change, and a database error inside ``apply_inventory`` rolling back to the
-caller's savepoint so the surrounding transaction still commits.
+service through the upsert's ``ON CONFLICT ON CONSTRAINT
+uq_services_host_signature_unit``, two overlapping reports for one host both
+succeeding and leaving one row, one health event per status change and none per
+unchanged report, a service that stopped being marked ``down`` once rather than per
+report, a ``service.health`` envelope published only on a change, ``last_check``
+reading the host's latest receipt instant rather than the newest event's, and a
+database error inside ``apply_inventory`` rolling back to the caller's savepoint so
+the surrounding transaction still commits.
 
 The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
 migrations build and it is truncated around every test, the host comes from ``make_host``,
@@ -16,6 +19,7 @@ and ``reset_singletons`` clears the realtime hub between tests.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -147,14 +151,21 @@ async def _report(
     *,
     now: datetime = NOW,
 ) -> list[discovery.Transition]:
-    """Run one report the way ingest does: apply, commit, then drop the identity map.
+    """Run one report the way ingest does: stamp the host, apply, commit, drop the identity map.
 
-    Expunging the session between reports is what forces the next upsert to read the
-    row from PostgreSQL, so the assertions below depend on the database's
-    NULLS NOT DISTINCT matching rather than on an identity-map cache hit.
+    ``ingest._apply_host_updates`` stamps ``hosts.last_report_at`` with the report's
+    receipt moment in the same transaction discovery runs in — the instant
+    ``list_services`` answers as a service's ``last_check`` — so the helper writes it on
+    the host row here. Expunging the session between reports is what forces the next
+    upsert to reach PostgreSQL, so the assertions below depend on the database's NULLS
+    NOT DISTINCT matching and on the stored host row rather than on an identity-map
+    cache hit.
     """
+    host = await database.session.get(Host, database.host.id)
+    assert host is not None
+    host.last_report_at = now
     transitions = await discovery.apply_inventory(
-        database.session, database.host, inventory, signals, now=now
+        database.session, host, inventory, signals, now=now
     )
     await database.session.commit()
     database.session.expunge_all()
@@ -212,6 +223,78 @@ async def test_first_seen_at_is_never_rewritten_by_a_later_report(database: _Dat
     first = {service.signature: service for service in await _services(database.session)}
     assert first["nginx"].first_seen_at == NOW
     assert first["nginx"].last_seen_at == NOW + timedelta(minutes=5)
+
+
+async def _wait_for_a_lock_waiter(session: AsyncSession) -> None:
+    """Block until another backend is waiting on a lock this session's transaction holds.
+
+    The gate that makes the overlap below deterministic: the second report has issued its
+    ``INSERT`` and is queued behind the first session's uncommitted rows, so committing
+    the first session is what releases it — the exact ordering that a check-then-act
+    lookup turned into a unique-constraint error.
+    """
+    for _ in range(1_000):
+        waiting = await session.scalar(
+            sa.text(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND pid <> pg_backend_pid() "
+                "AND wait_event_type = 'Lock'"
+            )
+        )
+        if waiting:
+            return
+        await asyncio.sleep(0.005)
+    pytest.fail("the overlapping apply_inventory never waited on a lock")
+
+
+async def test_two_overlapping_reports_for_one_service_both_succeed_with_one_row(
+    database: _Database,
+) -> None:
+    """The constraint resolves the race instead of raising on the loser of two reports.
+
+    Two sessions apply one report for the same host at overlapping moments. The first
+    inserts the new rows and holds them uncommitted; the second blocks on the unique
+    index until the first commits and then takes the ``ON CONFLICT`` update path
+    instead of failing on ``uq_services_host_signature_unit``. A check-then-act lookup
+    would have let the second session miss the uncommitted row and raise
+    ``IntegrityError`` once the first committed — which ``ingest`` turns into a
+    rolled-back discovery savepoint and a failing ``ingest_discovery`` stage.
+    """
+    first = database.session
+    host = await first.get(Host, database.host.id)
+    assert host is not None
+    transitions = await discovery.apply_inventory(first, host, _sim_inventory(), now=NOW)
+
+    later = NOW + timedelta(seconds=30)
+    second = database.factory()
+    try:
+        other_host = await second.get(Host, database.host.id)
+        assert other_host is not None
+        overlapping = asyncio.create_task(
+            discovery.apply_inventory(second, other_host, _sim_inventory(), now=later)
+        )
+        await _wait_for_a_lock_waiter(first)
+        await first.commit()
+        assert await overlapping == []
+        await second.commit()
+    finally:
+        await second.close()
+
+    assert [(item.signature, item.from_status, item.to_status) for item in transitions] == [
+        ("nginx", "unknown", "ok"),
+        ("redis", "unknown", "ok"),
+    ]
+    services = await _services(database.session)
+    assert [(service.signature, service.unit) for service in services] == [
+        ("nginx", None),
+        ("redis", None),
+    ]
+    assert [service.first_seen_at for service in services] == [NOW, NOW]
+    assert [service.last_seen_at for service in services] == [later, later]
+    # The second report lands after the first committed, so it reads the first
+    # report's events as the current state and appends none of its own.
+    for service in services:
+        assert [event.status for event in await _events(database.session, service.id)] == ["ok"]
 
 
 async def test_removing_redis_appends_one_down_event_and_keeps_its_row(
@@ -679,10 +762,12 @@ async def test_list_services_reads_one_event_per_service_in_two_statements(
         event.remove(database.engine.sync_engine, "after_cursor_execute", _record)
 
     # Two statements, and the second one answers two rows for six stored events:
-    # nginx's single ``ok`` and redis's newest, not redis's five transitions.
+    # nginx's single ``ok`` and redis's newest, not redis's five transitions. Both rows
+    # read ``last_check`` at the host's latest receipt instant — nginx's only event is
+    # still at NOW, which is why the event's own timestamp is not what the column reports.
     assert rows_returned == [2, 2]
     assert [(item.service.signature, item.status, item.last_check) for item in listed] == [
-        ("nginx", "ok", NOW),
+        ("nginx", "ok", newest),
         ("redis", "ok", newest),
     ]
 
@@ -705,6 +790,63 @@ async def test_list_services_reads_the_later_event_when_two_share_an_instant(
     assert redis.status == "down"
     assert redis.service.status == "down"
     assert redis.last_check == NOW
+
+
+async def test_a_healthy_services_last_check_advances_at_one_event(
+    database: _Database,
+) -> None:
+    """Each identical report re-checks the service without appending a health event.
+
+    The health history is a transition log, so a service that stays ``ok`` keeps one
+    event at its discovery instant; ``last_check`` is the host's latest receipt instant,
+    so it moves with every report instead of freezing at that event — the column exists
+    to say when the service was last checked, not when it last changed state.
+    """
+    for step in range(3):
+        await _report(database, _sim_inventory(), now=NOW + timedelta(seconds=30 * step))
+    newest = NOW + timedelta(seconds=60)
+
+    listed = await discovery.list_services(database.session, host_id=database.host.id)
+
+    assert [(item.service.signature, item.status, item.last_check) for item in listed] == [
+        ("nginx", "ok", newest),
+        ("redis", "ok", newest),
+    ]
+    for item in listed:
+        assert [event.status for event in await _events(database.session, item.service.id)] == [
+            "ok"
+        ]
+
+
+async def test_a_service_down_on_a_reporting_host_reads_the_fresh_report_as_its_last_check(
+    database: _Database,
+) -> None:
+    """A stopped service is re-evaluated on every report, so its last check is the latest one.
+
+    Redis keeps one row whose ``last_seen_at`` froze at the report that still saw it and
+    one ``down`` event at the report that stopped seeing it; the host keeps reporting
+    without it, so the next report re-checks the row as ``down`` and advances the host's
+    ``last_report_at`` without appending an event. ``last_check`` must read that fresh
+    receipt instant — neither the frozen ``last_seen_at`` nor the older event's time.
+    """
+    later = NOW + timedelta(seconds=30)
+    later_still = NOW + timedelta(seconds=60)
+    await _report(database, _sim_inventory(), now=NOW)
+    await _report(database, _sim_inventory(redis=False), now=later)
+    await _report(database, _sim_inventory(redis=False), now=later_still)
+
+    listed = await discovery.list_services(database.session, host_id=database.host.id)
+    assert [(item.service.signature, item.status, item.last_check) for item in listed] == [
+        ("nginx", "ok", later_still),
+        ("redis", "down", later_still),
+    ]
+    redis = next(item for item in listed if item.service.signature == "redis")
+    assert redis.service.last_seen_at == NOW
+    events = await _events(database.session, redis.service.id)
+    assert [(event.status, event.created_at) for event in events] == [
+        ("ok", NOW),
+        ("down", later),
+    ]
 
 
 async def test_list_services_orders_by_host_name_then_signature(database: _Database) -> None:
@@ -731,7 +873,15 @@ async def test_list_services_orders_by_host_name_then_signature(database: _Datab
 async def test_a_never_probed_service_reads_unknown_with_no_last_check(
     database: _Database,
 ) -> None:
-    """A row with no health event yet is listed, not hidden, and is not healthy."""
+    """A row with no health event yet is listed, not hidden, and is not healthy.
+
+    The host has reported (``last_report_at`` is set), and the row still carries no
+    ``last_check``: ``last_check`` is the instant a check was recorded for the service,
+    so a service that was never probed has none.
+    """
+    host = await database.session.get(Host, database.host.id)
+    assert host is not None
+    host.last_report_at = NOW
     database.session.add(
         Service(
             host_id=database.host.id,

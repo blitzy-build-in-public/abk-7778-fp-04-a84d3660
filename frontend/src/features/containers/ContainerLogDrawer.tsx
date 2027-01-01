@@ -30,6 +30,20 @@
  *   each render their own sentence, and none of them starts a reconnect loop:
  *   an expired ticket reports itself rather than hammering the handshake.
  *
+ * The stream is a modal dialog, not a panel in the page flow. `Modal` portals
+ * the surface into `document.body`, carries `role="dialog"` with
+ * `aria-modal="true"` and the `Logs — <container>` title as its accessible
+ * name, dims the page behind a scrim at the dialog z-index layer, moves focus
+ * in on open, traps Tab, dismisses on Escape or a scrim click and restores
+ * focus to the opener on close (plan 0.6.2, 0.6.5). The operator therefore sees
+ * the output the moment they click Logs on a container row instead of a card
+ * appended below the fold. The Close button, Escape and the scrim all run the
+ * one `handleClose` path, so every dismissal ends the stream the same way
+ * (plan 0.4.5). Close stays enabled in every phase because dismissing the
+ * dialog must always work; `sendFrame` drops a frame aimed at a socket that is
+ * not open rather than queueing it, while Pause and Resume stay disabled until
+ * the socket is open because they address a live stream.
+ *
  * The lines are a local, bounded view of what the socket delivered and not a
  * cache of server state, so they live in component state rather than in
  * TanStack Query (plan 0.14.1). Every colour, length, radius and font below is
@@ -43,7 +57,7 @@ import type { Container, ContainerLogFrame, StreamTicket } from '../../api/types
 import { StatusBadge } from '../../components/ui/Badge';
 import type { StatusTone } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
-import { Card } from '../../components/ui/Card';
+import { Modal } from '../../components/ui/Modal';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { colors, fonts, fontSizes, lineHeight, radii, space, spacePx } from '../../theme';
 
@@ -143,7 +157,7 @@ type OutboundFrame = { type: 'pause' | 'resume' | 'close' };
  */
 type PauseOrigin = 'backpressure' | 'operator' | null;
 
-/** Badge shown in the panel header for each phase. */
+/** Badge shown in the dialog's status row for each phase. */
 const PHASE_BADGES: Record<DrawerPhase, { readonly tone: StatusTone; readonly label: string }> = {
   connecting: { tone: 'neutral', label: 'connecting' },
   open: { tone: 'up', label: 'live' },
@@ -311,6 +325,19 @@ const styles = {
     minWidth: 0,
   },
   /**
+   * The phase badge row above the stream. `Modal` owns the title and the
+   * footer actions and has no header-actions slot, so the badge leads the
+   * dialog body; the bottom margin is the same spacing step the buffer uses
+   * between its own children.
+   */
+  statusRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    marginBottom: space[3],
+    minWidth: 0,
+  },
+  /**
    * The dropped-line notice sits above the viewport. Muted text rather than a
    * status colour: the sentence carries the meaning, and colour stays reserved
    * for status badges (plan 0.7.5).
@@ -324,9 +351,9 @@ const styles = {
   },
   /**
    * The scroll viewport. `colors.control` is the fill one step below `surface`
-   * so the log well reads as a well inside the `Card` rather than as more of
-   * the panel, and the height ceiling keeps a chatty container from pushing the
-   * rest of the host tab off screen.
+   * so the log well reads as a well inside the dialog surface rather than as
+   * more of the panel, and the height ceiling keeps a chatty container from
+   * growing the dialog past the viewport.
    */
   viewport: {
     display: 'flex',
@@ -372,11 +399,11 @@ const styles = {
 export interface ContainerLogDrawerProps {
   /** Host the container runs on; part of the socket path and the ticket scope. */
   hostId: string;
-  /** The container whose output is shown: `id` addresses the stream, `name` titles the panel. */
+  /** The container whose output is shown: `id` addresses the stream, `name` titles the dialog. */
   container: Pick<Container, 'id' | 'name'>;
-  /** Whether the drawer is shown. While false the component renders nothing and holds no socket. */
+  /** Whether the dialog is shown. While false the component renders nothing and holds no socket. */
   open: boolean;
-  /** Called by the Close button; the parent clears its selection and the socket is closed. */
+  /** Called by the Close button, Escape and a scrim click; the parent clears its selection and the socket is closed. */
   onClose: () => void;
   /** Lines of backlog requested on connect, passed as `?tail=`. Defaults to 200. */
   tailLines?: number;
@@ -385,7 +412,10 @@ export interface ContainerLogDrawerProps {
 /**
  * One container's live log output: a bounded buffer over a ticket-authenticated
  * WebSocket, with pause/resume flow control, a dropped-line notice and a
- * distinct sentence for every way the stream can end (plan 0.4.5, 0.7.3).
+ * distinct sentence for every way the stream can end (plan 0.4.5, 0.7.3). The
+ * output is presented in a modal dialog, so clicking Logs on a container row
+ * puts the stream in front of the operator with dialog semantics and a focus
+ * contract rather than appending a card below the fold (plan 0.6.2, 0.6.5).
  */
 export function ContainerLogDrawer({
   hostId,
@@ -427,8 +457,8 @@ export function ContainerLogDrawer({
   // follow a close the drawer itself performed are ignored.
   const endedRef = useRef(false);
   // True once a `close` frame has gone out on this connection, so dismissing
-  // the drawer through the Close button does not let the effect cleanup send a
-  // second one.
+  // the dialog through the Close button, Escape or the scrim does not let the
+  // effect cleanup send a second one.
   const closeSentRef = useRef(false);
   // Follow state for the auto-scroll effect, which must not re-subscribe on
   // every scroll event.
@@ -593,9 +623,11 @@ export function ContainerLogDrawer({
   }, [sendFrame]);
 
   /**
-   * Close the drawer: tell the server the session is over, then let the parent
-   * clear its selection. The socket itself is closed by the effect cleanup that
-   * runs when `open` turns false (plan 0.4.5).
+   * Dismiss the dialog: tell the server the session is over, then let the
+   * parent clear its selection. The Close button, Escape and a scrim click all
+   * arrive here, so every dismissal ends the stream the same way; the socket
+   * itself is closed by the effect cleanup that runs when `open` turns false
+   * (plan 0.4.5).
    */
   const handleClose = useCallback((): void => {
     sendFrame({ type: 'close' });
@@ -903,11 +935,12 @@ export function ContainerLogDrawer({
   }
 
   return (
-    <Card
+    <Modal
+      open={open}
       title={`Logs — ${container.name}`}
-      actions={
+      onClose={handleClose}
+      footer={
         <>
-          <StatusBadge tone={badge.tone} label={badge.label} />
           {phase === 'paused' ? (
             <Button variant="secondary" size="sm" disabled={!socketOpen} onClick={handleResume}>
               Resume
@@ -923,19 +956,23 @@ export function ContainerLogDrawer({
             </Button>
           )}
           {/*
-            Pause/Resume and Close address the stream, so plan 0.4.5 keeps them
-            disabled while the socket is not open: no frame is queued at a dead
-            socket. The parent owns `open`, so a drawer whose stream has ended is
-            dismissed from the surrounding screen.
+            Pause and Resume address the live stream, so they stay disabled
+            until the socket is open: no frame is queued at a dead socket
+            (plan 0.4.5). Close is enabled in every phase, because dismissing
+            the dialog must always work and `sendFrame` already drops a frame
+            aimed at a socket that is not open rather than queueing it.
           */}
-          <Button variant="ghost" size="sm" disabled={!socketOpen} onClick={handleClose}>
+          <Button variant="ghost" size="sm" onClick={handleClose}>
             Close
           </Button>
         </>
       }
     >
+      <div style={styles.statusRow}>
+        <StatusBadge tone={badge.tone} label={badge.label} />
+      </div>
       {body}
-    </Card>
+    </Modal>
   );
 }
 

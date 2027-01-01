@@ -31,6 +31,14 @@ scheduler's job-named ``error`` record is the single record of the failed tick
 and the ``topology`` job's ``last_error`` names the cause on
 ``GET /api/v1/system/health`` (plan 0.7.4); the next tick retries.
 
+A tick whose snapshot is incomplete — a reporting host has not yet sent its first
+report to this process since a restart emptied the memory-only inventory cache — is a
+successful refresh and does not raise: every row and inventory the tick had was built
+into the snapshot, and ``topology.stats()["stale"]`` reports the failed-refresh flag
+alone. The ``topology`` job therefore records no error for that warming window; the
+``stale`` the endpoint answers meanwhile comes from the topology service's own
+not-yet-populated marker, not from ``stats()``.
+
 Nothing is logged here: the scheduler's job-named ``error`` record of the failed
 tick is the single one (plan 0.7.4), the division ``log_partitions``, ``retention``
 and ``evaluation`` keep too. That record's text comes from

@@ -36,9 +36,12 @@ The pieces
   configures only its own loggers, so the entry point owns it; importing this module
   still configures no logging.
 * **Middleware.** Pure-ASGI middleware for the request id and access log, the
-  dashboard's security headers (plan 0.14.2) and CORS from the configured origins.
-  Pure ASGI rather than ``BaseHTTPMiddleware`` because the latter buffers a streaming
-  response and cannot be trusted around the WebSocket routes.
+  dashboard's security headers (plan 0.14.2), CORS from the configured origins and gzip
+  compression of the responses above :data:`GZIP_MINIMUM_SIZE` bytes. Pure ASGI rather
+  than ``BaseHTTPMiddleware`` because the latter buffers a streaming response and cannot
+  be trusted around the WebSocket routes; compression is Starlette's own
+  :class:`GZipMiddleware`, which streams a body chunk by chunk, leaves a response that
+  already carries a ``Content-Encoding`` alone and passes the WebSocket routes through.
 * **``GET /healthz``.** Unauthenticated readiness reporting database, storage, agent
   channels, workers and the dashboard bundle separately, through the one composition in
   :mod:`app.services.health`; it answers 503 only when PostgreSQL is unreachable (plan
@@ -80,6 +83,7 @@ from sqlalchemy.exc import NoInspectionAvailable
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.routing import Match
 from starlette.types import ASGIApp, ExceptionHandler, Message, Receive, Scope, Send
 
@@ -134,6 +138,21 @@ ASSETS_PREFIX: Final[str] = "assets/"
 #: asset names would never reach a returning browser.
 IMMUTABLE_CACHE_CONTROL: Final[str] = "public, max-age=31536000, immutable"
 DOCUMENT_CACHE_CONTROL: Final[str] = "no-cache"
+
+#: The smallest response the gzip layer compresses: Starlette's own default, so the
+#: readiness probe and the small JSON answers every screen polls stay identity, and a body
+#: that would grow by gzip's header and trailer is never handed to a compressor at all.
+GZIP_MINIMUM_SIZE: Final[int] = 500
+
+#: The zlib level the compressed responses use. Six is zlib's own default; level nine
+#: costs several times the CPU per megabyte of JSON for a few percent smaller output, and
+#: the large alert and bundle payloads are the requests this layer exists for.
+GZIP_COMPRESSLEVEL: Final[int] = 6
+
+# gzip is the only encoding offered, deliberately: brotli would shave a further few percent
+# off the JavaScript bundle but adds a dependency the stack does not carry (plan 0.5),
+# while every browser and HTTP client offers gzip, so nothing is left uncompressed for the
+# want of a second coding.
 
 #: The whole teardown shares one deadline of this length: uvicorn forwards SIGTERM and
 #: the orchestrator stops the container 10 s later (plan 0.7.3), so every close step
@@ -1146,7 +1165,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     _mount_spa(app)
 
     # The last middleware added is the outermost: the access log wraps the security
-    # headers, which wrap CORS, which wraps the routes and their exception handlers.
+    # headers, which wrap CORS, which wraps compression, which wraps the routes and their
+    # exception handlers. Compression sits innermost so every header the layers above add
+    # — ``X-Request-Id``, the security headers, the CORS origin — is written onto the
+    # response start message the compressed body travels under.
+    app.add_middleware(
+        GZipMiddleware,
+        minimum_size=GZIP_MINIMUM_SIZE,
+        compresslevel=GZIP_COMPRESSLEVEL,
+    )
     app.add_middleware(DynamicCORSMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(RequestLogMiddleware)

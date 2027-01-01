@@ -13,8 +13,9 @@ What the suite pins, and why each pin matters:
 * **The filters reach the service unchanged.** Every documented query parameter is forwarded
   as its own keyword argument, a blank or whitespace-only value is read as absent, an aware
   timestamp is normalised to UTC and a naive one is read as UTC. ``level`` is not
-  pre-validated, and ``limit`` is forwarded unclamped (default 100) because the service owns
-  the 1-500 clamp.
+  pre-validated, and ``limit`` defaults to 100 with the 1-500 window the route's query
+  declaration bounds it to, the window the log store holds: an in-range value reaches the
+  service as sent and an out-of-range one is refused at the parameter, never clamped.
 * **Refusals are 422 in the uniform envelope and echo nothing.** An unparseable ``from`` or
   ``to`` names the parameter and not the rejected text, a window with ``stop <= start`` is
   refused the same way, and a tampered cursor reaches the service and comes back as
@@ -660,13 +661,14 @@ async def test_a_tampered_cursor_reaches_the_service_and_surfaces_as_422(
     ("params", "expected"),
     [
         pytest.param({}, 100, id="default-100"),
-        pytest.param({"limit": "1000"}, 1000, id="above-the-ceiling"),
-        pytest.param({"limit": "0"}, 0, id="below-the-floor"),
+        pytest.param({"limit": "1"}, 1, id="at-the-floor"),
+        pytest.param({"limit": "500"}, 500, id="at-the-ceiling"),
     ],
 )
-async def test_limit_is_forwarded_unclamped(
+async def test_limit_inside_the_page_bound_reaches_the_service(
     monkeypatch: pytest.MonkeyPatch, params: Mapping[str, str], expected: int
 ) -> None:
+    """An in-range page size reaches the search service, and an absent one defaults to 100."""
     recorder = SearchRecorder()
     monkeypatch.setattr(logs, "search", recorder)
     app = _build_app(FakeSession())
@@ -675,6 +677,34 @@ async def test_limit_is_forwarded_unclamped(
 
     assert response.status_code == 200
     assert recorder.calls[0]["limit"] == expected
+
+
+@pytest.mark.parametrize(
+    "limit",
+    ["0", "-5", "501", "1000"],
+    ids=["zero", "negative", "one-past-the-ceiling", "far-above-the-ceiling"],
+)
+async def test_limit_outside_the_page_bound_is_refused_before_the_service(
+    monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    """A page size off either end of 1-500 is a request-validation 422 naming ``limit``.
+
+    The query parameter carries the same window the log store holds, so FastAPI refuses the
+    request before the handler runs: the search service is never called and no silently
+    resized page is produced. The uniform error envelope is ``app.main``'s validation handler,
+    which ``tests/integration/test_routes_logs.py`` asserts over the assembled app; this unit
+    suite installs only the ``AppError`` handler, so the locator pydantic reports for the
+    rejected parameter is what is checked here.
+    """
+    recorder = SearchRecorder()
+    monkeypatch.setattr(logs, "search", recorder)
+    app = _build_app(FakeSession())
+
+    response = await _get(app, headers=_bearer(), params={"limit": limit})
+
+    assert response.status_code == 422
+    assert [error["loc"][-1] for error in response.json()["detail"]] == ["limit"]
+    assert recorder.calls == []
 
 
 # --- The page shape --------------------------------------------------------------

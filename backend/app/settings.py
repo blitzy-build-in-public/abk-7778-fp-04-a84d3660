@@ -63,7 +63,7 @@ _ASYNC_POSTGRES_SCHEME = "postgresql+asyncpg://"
 _MIN_REDACTABLE_SECRET_LENGTH = 4
 _REDACTED = "***"
 
-# Applied in this order: the specific shapes first, the generic header last.
+# Applied in this order: the specific shapes first, the generic headers last.
 # Any http(s) URL shaped like a webhook endpoint, whatever the host: the local
 # stub (`http://slackstub:8099/webhook`), Slack itself and any relay in front of
 # it. Ordinary application URLs (the public URL, the API base) carry none of
@@ -104,6 +104,21 @@ _AUTHORIZATION_HEADER_PATTERN = re.compile(
     r"|[^\s,;\"']+"
     r")"
 )
+# A ``Cookie`` header carries the refresh token — a runtime-issued seven-day
+# credential that is in no configuration, so no registered secret can match it —
+# and every other cookie travels in the same header. The header name is matched
+# rather than the value's shape, so the name stays readable while the value is
+# replaced: a bare header value runs to the end of its line (the ``; Path=/;
+# HttpOnly`` attributes included, since none of them may survive either), and a
+# quoted value — the mapping member ``'cookie': 'a=b'`` a structured record
+# renders — stops at its own closing quote so the fields after it stay intact.
+# The quoted alternative comes first so a closed quote wins over the end-of-line
+# mask, and an unclosed quote falls back to it instead of leaving the value in
+# the line. ``\bcookie\b`` also matches the ``cookie`` in ``Set-Cookie`` and
+# leaves the ``Set-`` prefix readable.
+_COOKIE_HEADER_PATTERN = re.compile(
+    r"(?i)(\bcookie\b[\"']?\s*[:=]\s*)(?:([\"'])(?:\\.|(?!\2)[^\\\r\n])*\2|[^\r\n]*)"
+)
 
 # Loggers whose records reach an operator, a container log or a bug report.
 # The root logger name is ""; uvicorn and the client libraries install their own
@@ -113,11 +128,30 @@ _REDACTED_LOGGER_NAMES = (
     "uvicorn",
     "uvicorn.error",
     "uvicorn.access",
+    "uvicorn.asgi",
     "sqlalchemy.engine",
     "influxdb_client",
     "httpx",
     "aiosmtplib",
 )
+
+# Uvicorn's own loggers: the server diagnostics, the access line and the ASGI
+# messages. Under ``--log-level debug`` uvicorn sets them to DEBUG, and the
+# websockets protocol it drives then logs every handshake header — the ``cookie``
+# header carrying the live refresh token among them — and every raw WebSocket
+# frame payload, which is terminal keystrokes or stream content (plan 0.4.3,
+# 0.4.5). No pattern can mask those: a frame payload has no credential shape,
+# and a refresh token is a runtime-issued value rather than a configured secret.
+# :func:`install_log_redaction` therefore holds these loggers at INFO or above
+# whatever level the server was started with, while the application's own records
+# are emitted on ``app.*`` loggers and keep the operator's chosen verbosity.
+_SERVER_LOGGER_NAMES = (
+    "uvicorn",
+    "uvicorn.error",
+    "uvicorn.access",
+    "uvicorn.asgi",
+)
+_SERVER_LOG_LEVEL_FLOOR = logging.INFO
 
 # Every attribute a bare ``logging.LogRecord`` carries, read off an instance
 # rather than listed by hand so it cannot drift from the interpreter it runs on
@@ -584,7 +618,12 @@ class Settings(BaseSettings):
 # Secrets reach logs through library debug output and exception text, so the
 # scrubbing happens on the record itself. Reviewer discipline is not a control:
 # a driver error message or an HTTP client debug line carries the DSN or the
-# bearer header verbatim.
+# bearer header verbatim. Two server-side leaks no pattern can reach are closed
+# beside the patterns: uvicorn's protocol DEBUG output — handshake headers
+# including the refresh-token cookie, and raw WebSocket frames — is held above
+# that level by the INFO floor on uvicorn's own loggers, and the query string on
+# uvicorn's access line is dropped from the record's request target because a
+# percent-encoded credential in it matches no pattern.
 #
 # The known secret literals live in a frozen set that is replaced wholesale
 # under a lock, so a filter running on another thread iterates a stable snapshot
@@ -601,19 +640,36 @@ def _register_known_secrets(values: Iterable[str]) -> None:
             _known_secrets = _known_secrets | usable
 
 
+def _mask_cookie_header(match: re.Match[str]) -> str:
+    """Return one ``Cookie`` header match with its value replaced by ``***``.
+
+    A quoted value — the mapping member ``'cookie': 'a=b'`` a structured record
+    renders — keeps its quotes so the surrounding text stays readable and the
+    fields after it survive; a bare header value runs to the end of its line and
+    is replaced whole.
+    """
+    prefix = match.group(1)
+    quote = match.group(2)
+    if quote:
+        return f"{prefix}{quote}{_REDACTED}{quote}"
+    return f"{prefix}{_REDACTED}"
+
+
 def redact(value: str) -> str:
     """Return ``value`` with credentials replaced by ``***``.
 
     Covers the shapes this product emits — bearer tokens, webhook URLs on any
     host, passwords inside a DSN, a browser socket's ``ticket`` query parameter,
-    ``Authorization`` header values of any scheme — and, once a configuration
-    has been loaded, the literal secret values it holds.
+    ``Authorization`` header values of any scheme, ``Cookie`` and ``Set-Cookie``
+    header values — and, once a configuration has been loaded, the literal secret
+    values it holds.
     """
     redacted = _WEBHOOK_URL_PATTERN.sub(_REDACTED, value)
     redacted = _BEARER_PATTERN.sub(_REDACTED, redacted)
     redacted = _DSN_CREDENTIAL_PATTERN.sub(rf"\1{_REDACTED}@", redacted)
     redacted = _TICKET_PARAM_PATTERN.sub(rf"\1{_REDACTED}", redacted)
     redacted = _AUTHORIZATION_HEADER_PATTERN.sub(rf"\1{_REDACTED}", redacted)
+    redacted = _COOKIE_HEADER_PATTERN.sub(_mask_cookie_header, redacted)
     for secret in _known_secrets:
         if secret in redacted:
             redacted = redacted.replace(secret, _REDACTED)
@@ -853,9 +909,43 @@ def _build_redacting_record_factory(
     return _redacting_record_factory
 
 
+class _AccessQueryStripFilter(logging.Filter):
+    """Drop the query string from a uvicorn access record's request target.
+
+    uvicorn's access record carries its five fields in ``record.args`` — client,
+    method, request target, HTTP version, status code — and
+    ``uvicorn.logging.AccessFormatter`` unpacks them to build the request line.
+    The target arrives as the path with the full query string appended, where a
+    percent-encoded credential shape (``Bearer+...``, ``https%3A%2F%2F...``)
+    defeats every pattern :func:`redact` applies; the application's own JSON
+    access record already logs the route without a query string, so this filter
+    gives the server's plain-text line the same content. A record whose arguments
+    are not that five-tuple — a handshake line, an application record — passes
+    through unchanged.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5:
+            target = args[2]
+            if isinstance(target, str) and "?" in target:
+                path = target.partition("?")[0]
+                record.args = (*args[:2], path, *args[3:])
+        return True
+
+
+_ACCESS_QUERY_STRIP_FILTER = _AccessQueryStripFilter()
+
+
 def _attach_redaction(target: logging.Logger | logging.Handler) -> None:
     if not any(isinstance(existing, RedactionFilter) for existing in target.filters):
         target.addFilter(_REDACTION_FILTER)
+
+
+def _attach_access_query_strip(target: logging.Logger | logging.Handler) -> None:
+    """Attach the access-query strip filter once, beside the pattern filters."""
+    if not any(isinstance(existing, _AccessQueryStripFilter) for existing in target.filters):
+        target.addFilter(_ACCESS_QUERY_STRIP_FILTER)
 
 
 def install_log_redaction() -> None:
@@ -879,14 +969,30 @@ def install_log_redaction() -> None:
     factory) or created before this call. No root handler is added, so a later
     ``logging.basicConfig()`` still configures one.
 
+    Two leaks no pattern can mask are closed beside the patterns. The loggers in
+    ``_SERVER_LOGGER_NAMES`` — uvicorn's own — are held at an INFO floor: under
+    ``--log-level debug`` uvicorn sets them to DEBUG, and the websockets protocol
+    it drives then logs every handshake header (the ``cookie`` header carrying the
+    live refresh token among them) and every raw WebSocket frame payload, which
+    is terminal keystrokes or stream content (plan 0.4.3, 0.4.5). A logger
+    already at or above INFO is left exactly as the server or an operator set
+    it, the root logger and every ``app.*`` logger keep the verbosity the
+    operator chose, and a second call changes no level. And the query string on
+    uvicorn's access line is removed rather than masked:
+    :class:`_AccessQueryStripFilter` is attached to the ``uvicorn.access`` logger
+    and the handlers it holds at call time, so the access record's request target
+    reaches the formatter as its path alone and a percent-encoded credential in
+    an operator query can never be logged. The access log itself stays enabled.
+
     Call it from the application lifespan and from the CLI, never at import time,
     so importing the configuration cannot reconfigure logging as a side effect.
     Idempotent: while the factory this call installed is still the installed one,
-    a second call neither wraps it again nor stacks a filter. When another caller
-    replaced or wrapped the factory in between, one redacting factory is built
-    around the replacement; because each factory calls the delegate it was built
-    with, the chain ends at the interpreter's factory and a wrapper around an
-    earlier redacting factory cannot make the chain call itself.
+    a second call neither wraps it again nor stacks a filter, and a level already
+    at the floor is left alone. When another caller replaced or wrapped the
+    factory in between, one redacting factory is built around the replacement;
+    because each factory calls the delegate it was built with, the chain ends at
+    the interpreter's factory and a wrapper around an earlier redacting factory
+    cannot make the chain call itself.
     """
     global _installed_record_factory, _record_factory_delegate
     with _record_factory_lock:
@@ -895,6 +1001,17 @@ def install_log_redaction() -> None:
             _record_factory_delegate = installed
             _installed_record_factory = _build_redacting_record_factory(installed)
             logging.setLogRecordFactory(_installed_record_factory)
+    for name in _SERVER_LOGGER_NAMES:
+        logger = logging.getLogger(name)
+        # ``logger.level`` is what this logger alone is set to, NOTSET (0) included:
+        # a level below INFO — DEBUG or unset — is raised to the floor, and a level
+        # an operator raised above it is left untouched.
+        if logger.level < _SERVER_LOG_LEVEL_FLOOR:
+            logger.setLevel(_SERVER_LOG_LEVEL_FLOOR)
+    access_logger = logging.getLogger("uvicorn.access")
+    _attach_access_query_strip(access_logger)
+    for handler in access_logger.handlers:
+        _attach_access_query_strip(handler)
     for name in _REDACTED_LOGGER_NAMES:
         logger = logging.getLogger(name)
         _attach_redaction(logger)

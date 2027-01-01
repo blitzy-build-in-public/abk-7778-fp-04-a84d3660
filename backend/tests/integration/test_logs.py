@@ -12,8 +12,8 @@ What this module proves, section by section:
 * **The page contract.** ``{items, next_cursor}`` with each item carrying exactly ``id``,
   ``ts``, ``host_id``, ``source``, ``level`` and ``message``; a query that matches nothing
   answers ``200`` with ``items == []`` and ``next_cursor is None`` rather than a 404 or a
-  500 (plan 0.10.2 row 6); ``limit`` is clamped to the 1-500 window the plan publishes and a
-  ``source_id`` outside the bigint range is a ``validation_error``.
+  500 (plan 0.10.2 row 6); a ``limit`` outside the 1-500 window the plan publishes and a
+  ``source_id`` outside the bigint range are both ``validation_error``.
 * **Full-text semantics, not substring matching.** ``q`` reaches PostgreSQL as a bound
   parameter through ``websearch_to_tsquery``, so a query is stemmed (``latencies`` finds
   ``latency``), order-insensitive (``gateway payment`` finds the line whose words are
@@ -794,48 +794,72 @@ async def test_the_window_is_half_open_on_the_stored_instant(
     ], "the boundary instant is inside the window `from` opens"
 
 
-# The rows seeded for the page clamp: one more than the largest page the plan publishes, in
-# one batch, so a limit above the ceiling has something to cut.
-_BULK_LINES = 501
+# The rows seeded for the page bound: one more than the largest page the plan publishes, in
+# one batch, so a page at the ceiling has a row behind it and a cursor to continue with.
+_BULK_LINES = logs.MAX_LIMIT + 1
 
 
 @pytest.mark.parametrize(
-    ("limit", "expected"),
-    [
-        pytest.param("900", 500, id="above-the-ceiling"),
-        pytest.param("500", 500, id="at-the-ceiling"),
-        pytest.param("0", 1, id="zero"),
-        pytest.param("-3", 1, id="negative"),
-    ],
+    "limit",
+    ["900", "0", "-3"],
+    ids=["above-the-ceiling", "zero", "negative"],
 )
-async def test_the_page_clamps_limit_to_the_published_bounds(
+async def test_a_limit_outside_the_published_bounds_is_a_validation_error(
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+    limit: str,
+) -> None:
+    """``limit`` outside 1-500 is refused at the parameter, never clamped to a page size.
+
+    The query parameter declares the page window the plan publishes and the log store holds,
+    so a dashboard asking for a thousand rows or for zero is told which parameter was
+    rejected instead of being handed a page it did not ask for. ``source_id`` is the other
+    parameter the route bounds, for the same reason: a comparison cannot bind an id outside
+    the bigint.
+    """
+    response = await _search(client, viewer_headers, limit=limit)
+
+    assert response.status_code == 422, response.text
+    error = response.json()["error"]
+    assert error["code"] == ErrorCode.validation_error.value
+    assert set(error["details"]["fields"]) == {"limit"}
+
+
+async def test_the_largest_published_page_is_served_whole_with_a_cursor(
     client: httpx.AsyncClient,
     make_host: Callable[..., Any],
     make_log_source: Callable[..., Any],
     now: datetime,
     viewer_headers: dict[str, str],
-    limit: str,
-    expected: int,
 ) -> None:
-    """``limit`` is clamped to 1-500, so an out-of-range page is sized rather than refused.
+    """``limit=500`` answers the newest five hundred rows of 501 and a cursor for the rest.
 
-    The contract published for ``limit`` is a clamp and not a ``422``: the route forwards the
-    value unclamped and the log store clamps it to its 1-500 window, so a dashboard asking
-    for a thousand rows gets the five hundred the store will serve and a zero or negative
-    limit gets the smallest page rather than an error. ``source_id`` is the parameter whose
-    range is validated instead, because a comparison cannot bind an id outside the bigint.
+    The page is ordered ``ts DESC, id DESC``, so the row at the ceiling's edge is the last
+    one returned and the one behind it is reached through ``next_cursor`` — the page size is
+    the caller's choice inside the window rather than a clamp the store applies on its own.
     """
     host, token = await make_host()
     source = await make_log_source(host, name="bulk")
     bulk = tuple(Line(-index, "info", f"bulk line {index}") for index in range(_BULK_LINES))
     await seed_lines(client, host, source, bulk, origin=now, headers=agent_headers(host, token))
 
-    page = _page_of(await _search(client, viewer_headers, limit=limit))
+    page = _page_of(await _search(client, viewer_headers, limit=str(logs.MAX_LIMIT)))
 
-    assert len(page["items"]) == expected
-    assert page["items"][0]["message"] == "bulk line 0", "the page starts at the newest row"
-    assert page["items"][-1]["message"] == f"bulk line {expected - 1}"
-    assert page["next_cursor"] is not None, "more rows remain behind every clamped page"
+    items = page["items"]
+    assert len(items) == logs.MAX_LIMIT
+    assert items[0]["message"] == "bulk line 0", "the page starts at the newest row"
+    assert items[-1]["message"] == f"bulk line {logs.MAX_LIMIT - 1}"
+    assert page["next_cursor"] is not None, "the row behind the ceiling is still to come"
+
+    rest = _page_of(
+        await _search(client, viewer_headers, limit="1", cursor=str(page["next_cursor"]))
+    )
+    assert [item["message"] for item in rest["items"]] == [f"bulk line {logs.MAX_LIMIT}"]
+    # A full page carries a cursor whatever it holds, so the walk ends on the page after it.
+    after = _page_of(
+        await _search(client, viewer_headers, limit="1", cursor=str(rest["next_cursor"]))
+    )
+    assert after == {"items": [], "next_cursor": None}
 
 
 @pytest.mark.parametrize(

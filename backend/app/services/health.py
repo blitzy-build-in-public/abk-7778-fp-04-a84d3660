@@ -18,20 +18,26 @@ What this module fixes, and why:
 * **The detail strings are fixed.** Each names a state in words an operator can act on and
   none is derived from an exception or from a job's error text, so no detail can carry a
   DSN, a URL, a table or partition name, a filesystem path or a token (plan 0.4.7).
-* **``GET /healthz`` omits the per-job list.** ``WorkersHealth.jobs`` carries each job's
-  ``last_error``, which is driver or client text that can name the DSN's host and port, a
-  table or a partition, or a path on disk. ``/healthz`` is unauthenticated — it is the
-  compose healthcheck, so anything that can reach the published backend port reads it
-  without a token — so :func:`compose_health_report` with ``include_jobs=False`` computes
-  the workers component's ``ok`` and ``detail`` from the full job list and sends
-  ``jobs: []``. The authenticated ``GET /api/v1/system/health`` passes
-  ``include_jobs=True`` and publishes the list (plan 0.7.4).
+* **``GET /healthz`` withholds the per-job list and the connected-channel count.**
+  ``WorkersHealth.jobs`` carries each job's ``last_error``, which is driver or client text
+  that can name the DSN's host and port, a table or a partition, or a path on disk, and the
+  ``agent_channels`` component's ``detail`` carries the number of live agent control
+  channels. ``/healthz`` is unauthenticated — it is the compose healthcheck, so anything
+  that can reach the published backend port reads it without a token — so
+  :func:`compose_health_report` with ``include_jobs=False`` computes the workers
+  component's ``ok`` and ``detail`` from the full job list and sends ``jobs: []``, and
+  computes the ``agent_channels`` component without its counter: ``detail`` is ``None``
+  when the sweep succeeded and the fixed :data:`CHANNEL_SWEEP_FAILED_DETAIL` sentence when
+  it failed. The authenticated ``GET /api/v1/system/health`` passes ``include_jobs=True``
+  and publishes the list and the count (plan 0.4.7, plan 0.7.4, plan 0.10.1: the probe
+  reports database and storage separately).
 * **``agent_channels.ok`` reflects the channel sweep.** The sweep is the ``agent_channels``
   scheduler job — :meth:`app.agent_hub.registry.AgentRegistry.reap_dead_connections` — so
   its ``last_error`` is the last reap outcome. A sweep that failed reports the component
-  ``ok`` false with the fixed ``"... connected; channel sweep failed"`` detail; the job's
-  own error text is never echoed into this component, because ``/healthz`` publishes it
-  unauthenticated.
+  ``ok`` false with the fixed :data:`CHANNEL_SWEEP_FAILED_DETAIL` sentence — prefixed by
+  the connected count on the authenticated ``GET /api/v1/system/health``, alone on
+  ``/healthz``; the job's own error text is never echoed into this component, because
+  ``/healthz`` publishes it unauthenticated.
 * **The bundle root is resolved once per app.** :func:`static_root` caches the outcome on
   ``app.state``, so neither health surface re-runs
   :func:`app.static_bundle.find_bundle_root` over the candidate directories per request and
@@ -92,9 +98,11 @@ BUNDLE_MISSING_DETAIL: Final[str] = "dashboard bundle not found"
 DATABASE_UNREACHABLE_DETAIL: Final[str] = "database unreachable"
 STORAGE_UNAVAILABLE_DETAIL: Final[str] = "storage_unavailable"
 
-#: The fixed suffix the ``agent_channels`` detail carries when the last channel sweep
-#: failed: the count is the fact the component publishes, and this says why it is not
-#: ``ok`` without echoing the job's error text.
+#: The fixed sentence the ``agent_channels`` detail carries when the last channel sweep
+#: failed. On the authenticated ``GET /api/v1/system/health`` it is the suffix after the
+#: connected count, which is the fact that component publishes; on the unauthenticated
+#: ``GET /healthz``, which carries no counter, it is the whole detail. Either way it says
+#: why the component is not ``ok`` without echoing the job's error text.
 CHANNEL_SWEEP_FAILED_DETAIL: Final[str] = "channel sweep failed"
 
 
@@ -168,22 +176,38 @@ async def influx_reachable() -> bool:
 
 
 def _agent_channels_component(
-    channels: Mapping[str, int], jobs: Sequence[WorkerStatus]
+    channels: Mapping[str, int],
+    jobs: Sequence[WorkerStatus],
+    *,
+    include_count: bool,
 ) -> HealthComponent:
-    """Return the ``agent_channels`` component: the connection count and the sweep's outcome.
+    """Return the ``agent_channels`` component: the sweep's outcome, and the count if asked.
 
-    ``detail`` always carries the count of connected agent channels, the fact the component
-    exists to publish. ``ok`` is derived from the channel sweep's last outcome — the
-    ``agent_channels`` job in ``jobs`` — so a registry sweep that failed reports the
-    component ``ok`` false with the fixed :data:`CHANNEL_SWEEP_FAILED_DETAIL` suffix. The
-    job's error text is deliberately not echoed: ``GET /healthz`` is unauthenticated and
-    publishes this component too. A job list without an ``agent_channels`` entry is not a
-    fault: it means no sweep has reported one.
+    ``ok`` is derived from the channel sweep's last outcome — the ``agent_channels`` job in
+    ``jobs`` — so a registry sweep that failed reports the component ``ok`` false with the
+    fixed :data:`CHANNEL_SWEEP_FAILED_DETAIL` detail; the job's error text is deliberately
+    not echoed. A job list without an ``agent_channels`` entry is not a fault: it means no
+    sweep has reported one.
+
+    ``include_count`` decides whether ``detail`` carries the count of connected agent
+    channels. The authenticated ``GET /api/v1/system/health`` passes ``True`` and gets
+    ``"<N> connected"``, with the fixed suffix when the sweep failed. The unauthenticated
+    ``GET /healthz`` passes ``False`` and gets no counter at all — ``None`` when the sweep
+    succeeded, the fixed sentence alone when it failed — because anything that can reach
+    the published backend port reads the probe without a token, and the number of live
+    agent control channels is internal state an unauthenticated client has no claim to
+    (plan 0.4.7, plan 0.10.1).
     """
     connected = channels.get("connected", 0)
-    detail = f"{connected} connected"
     sweep = next((job for job in jobs if job.job == scheduler.JOB_AGENT_CHANNELS), None)
-    if sweep is not None and sweep.last_error is not None:
+    failed = sweep is not None and sweep.last_error is not None
+    if not include_count:
+        return HealthComponent(
+            ok=not failed,
+            detail=CHANNEL_SWEEP_FAILED_DETAIL if failed else None,
+        )
+    detail = f"{connected} connected"
+    if failed:
         return HealthComponent(ok=False, detail=f"{detail}; {CHANNEL_SWEEP_FAILED_DETAIL}")
     return HealthComponent(ok=True, detail=detail)
 
@@ -198,12 +222,16 @@ async def compose_health_report(app: FastAPI, *, include_jobs: bool) -> tuple[He
     second return value is the database probe's answer, which is what ``GET /healthz``'s
     ``503`` gates on.
 
-    ``include_jobs`` decides whether the ``workers`` component publishes the per-job list.
-    With ``True`` — the authenticated ``GET /api/v1/system/health`` — ``jobs`` carries every
-    job's last outcome, whose ``last_error`` is the redacted failure text. With ``False`` —
-    the unauthenticated ``GET /healthz`` — the component's ``ok`` and ``detail`` are still
-    computed from the full list, and ``jobs`` is empty, so no job's error text leaves the
-    process on a surface anyone who can reach the port reads without a token.
+    ``include_jobs`` decides whether the report publishes what the unauthenticated probe
+    withholds: the ``workers`` component's per-job list and the ``agent_channels``
+    component's connected-channel count. With ``True`` — the authenticated
+    ``GET /api/v1/system/health`` — ``jobs`` carries every job's last outcome, whose
+    ``last_error`` is the redacted failure text, and ``agent_channels.detail`` carries the
+    count. With ``False`` — the unauthenticated ``GET /healthz`` — the components' ``ok``
+    and ``detail`` are still computed from the same inputs, ``jobs`` is empty and the
+    channel component carries no counter, so neither a job's error text nor the number of
+    live agent control channels leaves the process on a surface anyone who can reach the
+    port reads without a token (plan 0.4.7, plan 0.10.1).
     """
     database_ok, influx_ok = await asyncio.gather(db_session.check_database(), influx_reachable())
     channels = hub_registry.stats()
@@ -219,7 +247,7 @@ async def compose_health_report(app: FastAPI, *, include_jobs: bool) -> tuple[He
             ok=influx_ok,
             detail=None if influx_ok else STORAGE_UNAVAILABLE_DETAIL,
         ),
-        agent_channels=_agent_channels_component(channels, jobs),
+        agent_channels=_agent_channels_component(channels, jobs, include_count=include_jobs),
         workers=WorkersHealth(
             ok=not failing,
             detail=None if not failing else f"failing jobs: {', '.join(failing)}",

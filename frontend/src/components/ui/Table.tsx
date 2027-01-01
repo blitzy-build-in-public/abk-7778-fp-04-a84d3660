@@ -70,6 +70,16 @@
  *   where a card's own scroll wrapper clips it away and the ring would compute
  *   but never paint.
  *
+ * - A bounded table takes its vertical scroll and its header with it. When the
+ *   caller supplies `maxHeight`, that same `role="region"` scroller is capped at
+ *   the height and gains `overflow-y: auto`, and every header cell sticks to the
+ *   top of the scroller on the `zIndex.sticky` layer of the plan's z-index
+ *   contract (plan 0.6.3), so the rows pass beneath the column names instead of
+ *   covering them. A long result set then scrolls inside the primitive rather
+ *   than stretching the document and pushing every panel below it out of reach.
+ *   Without `maxHeight` nothing here changes: no cap, no sticky header, the
+ *   region scrolls horizontally only.
+ *
  * Styling contract (plan 0.6.5): every value below comes from `theme.ts`. The
  * design layer carries no border-width token for a table rule, so the header,
  * the body and one row to the next are separated by alternating
@@ -96,6 +106,7 @@ import {
   lineHeight,
   space,
   transition,
+  zIndex,
 } from '../../theme';
 import { StateMessage } from './StateMessage';
 
@@ -139,6 +150,13 @@ export interface TableProps<Row> {
   onRowClick?: (row: Row) => void;
   /** Accessible name of the table, rendered as a `<caption>` inside the table itself. */
   caption?: string;
+  /**
+   * Caps the height of the table's scroll region as a CSS length; the region
+   * keeps its horizontal scroll and gains `max-height` and `overflow-y: auto`,
+   * and the header cells stick to its top edge. Omitted: the table grows to its
+   * content and scrolls horizontally only.
+   */
+  maxHeight?: string;
 }
 
 /**
@@ -163,6 +181,26 @@ const SCROLL_REGION_STYLE: CSSProperties = {
   minWidth: 0,
   overflowX: 'auto',
   outlineOffset: FOCUS_RING_INSET_OFFSET,
+};
+
+/**
+ * The scroll region once it is bounded vertically by `maxHeight`: the same box,
+ * plus the vertical cap and its scrollbar. The header cells painted over rows
+ * that scroll under them sit on the `sticky` layer of the plan's z-index
+ * contract (plan 0.6.3), so a body cell can never paint over the header band.
+ */
+function scrollRegionStyle(maxHeight: string | undefined): CSSProperties {
+  if (maxHeight === undefined) {
+    return SCROLL_REGION_STYLE;
+  }
+  return { ...SCROLL_REGION_STYLE, maxHeight, overflowY: 'auto' };
+}
+
+/** A header cell of a bounded table: pinned to the top of its scroll region. */
+const STICKY_HEADER_CELL_STYLE: CSSProperties = {
+  position: 'sticky',
+  top: 0,
+  zIndex: zIndex.sticky,
 };
 
 /**
@@ -315,9 +353,18 @@ function alignOf<Row>(column: TableColumn<Row>): TableAlign {
   return column.align ?? 'left';
 }
 
-/** Per-column header geometry; `width` is the caller's string, forwarded as given. */
-function headerCellStyle<Row>(column: TableColumn<Row>): CSSProperties {
-  return { ...HEADER_CELL_STYLE, textAlign: alignOf(column), width: column.width };
+/**
+ * Per-column header geometry; `width` is the caller's string, forwarded as
+ * given. A bounded table adds the sticky placement, so an unbounded table's
+ * header cell is exactly the object it always was.
+ */
+function headerCellStyle<Row>(column: TableColumn<Row>, bounded: boolean): CSSProperties {
+  return {
+    ...HEADER_CELL_STYLE,
+    ...(bounded ? STICKY_HEADER_CELL_STYLE : {}),
+    textAlign: alignOf(column),
+    width: column.width,
+  };
 }
 
 /** Per-column body geometry, matching its header cell. */
@@ -396,8 +443,10 @@ export function Table<Row>({
   loading = false,
   onRowClick,
   caption,
+  maxHeight,
 }: TableProps<Row>): ReactElement {
   const interactive = onRowClick !== undefined;
+  const bounded = maxHeight !== undefined;
   // Inline styles cannot express `:hover`, so the hovered row lives in state,
   // keyed by `rowKey` so the fill stays with the row it belongs to through a
   // reorder or a refetch instead of following a position. Only an interactive
@@ -447,7 +496,7 @@ export function Table<Row>({
       role="region"
       tabIndex={0}
       aria-label={scrollRegionLabel(caption)}
-      style={SCROLL_REGION_STYLE}
+      style={scrollRegionStyle(maxHeight)}
     >
       <table style={TABLE_STYLE} aria-busy={loading ? true : undefined}>
         {hasCaption ? <caption style={CAPTION_STYLE}>{caption}</caption> : null}
@@ -455,7 +504,7 @@ export function Table<Row>({
           <thead>
             <tr>
               {columns.map((column) => (
-                <th key={column.key} scope="col" style={headerCellStyle(column)}>
+                <th key={column.key} scope="col" style={headerCellStyle(column, bounded)}>
                   {column.header}
                 </th>
               ))}

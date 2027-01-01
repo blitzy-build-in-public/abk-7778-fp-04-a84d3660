@@ -14,7 +14,8 @@ Every rule about a log line belongs to ``app.services.logs``: the ``tsvector`` q
 (``websearch_to_tsquery('english', :q)``), the outer join to ``log_sources`` that renders
 the source name, the ``ts DESC, id DESC`` order, the ``(ts, id)`` row-comparison cursor
 that ``app.security.allowlist.validate_cursor`` decodes, the half-open ``[start, stop)``
-window, the page clamp to 1-500, the batching of the live tail, the bounded per-subscriber
+window, the 1-500 page window ``app.services.logs.MIN_LIMIT``-``app.services.logs.MAX_LIMIT``
+this route declares on ``limit``, the batching of the live tail, the bounded per-subscriber
 queue with its ``dropped`` notice and the ``source removed`` ending when a source is
 disabled or deleted. This module builds no SQL, no tsquery and no partition name, and it
 never reports a removal to the tail fan-out: ``app.api.routes_hosts`` already calls
@@ -44,8 +45,12 @@ rather than capped, because applying them here would silently hide retained line
 naive timestamp is read as UTC, an unparseable one is ``422 invalid_range`` naming the
 parameter and never echoing the rejected text, and a window with ``stop <= start`` is
 refused the same way — the refusal ``app.api.routes_deployments`` gives for its own
-window. ``limit`` is not validated here: the service clamps it to 1-500, so a larger value
-is clamped rather than rejected, and the default 100 is the service's own default.
+window. ``limit`` is the exception: the query parameter declares the page window
+``app.services.logs.MIN_LIMIT``-``app.services.logs.MAX_LIMIT`` (1-500), the same constant
+the service holds, so a value outside it is a request-validation ``422`` naming the
+parameter rather than a silently resized page; the default 100 is the service's own
+default, and the service keeps clamping to that window as its defensive bound for a direct
+caller that never passes through this route.
 
 The cursor and its status code
 ------------------------------
@@ -522,8 +527,8 @@ async def _run_tail(websocket: WebSocket, host_id: str, source_id: int, flow: _T
             "model": ErrorEnvelope,
             "description": (
                 "The from/to window is unparseable, inverted or empty, `from` is a look-back "
-                "outside the supported vocabulary or ceiling, or the cursor is not one this "
-                "API issued."
+                "outside the supported vocabulary or ceiling, `limit` is not an integer or is "
+                "outside 1-500, or the cursor is not one this API issued."
             ),
         },
     },
@@ -570,7 +575,11 @@ async def search_logs(
     ] = None,
     limit: Annotated[
         int,
-        Query(description="Page size, clamped to 1-500 by the log service."),
+        Query(
+            ge=logs.MIN_LIMIT,
+            le=logs.MAX_LIMIT,
+            description="Page size in rows, 1-500; defaults to 100.",
+        ),
     ] = 100,
     cursor: Annotated[
         str | None,
@@ -580,11 +589,14 @@ async def search_logs(
     """Return one page of stored lines matching the caller's filters.
 
     The page itself is ``app.services.logs.search``: the ``tsvector`` predicate, the
-    ``ts DESC, id DESC`` order, the ``(ts, id)`` cursor and the 1-500 clamp are that
-    function's, and this handler passes the caller's filters through unchanged apart from
-    reading a blank value as absent and resolving a relative ``from`` look-back against the
-    wall clock. ``level`` is not pre-validated, so an unknown spelling matches no rows
-    instead of being refused. An empty result is ``200`` with
+    ``ts DESC, id DESC`` order, the ``(ts, id)`` cursor and the defensive 1-500 clamp are
+    that function's, and this handler passes the caller's filters through unchanged apart
+    from reading a blank value as absent and resolving a relative ``from`` look-back against
+    the wall clock. ``limit`` is the one filter the query parameter bounds: it declares
+    ``app.services.logs.MIN_LIMIT``-``app.services.logs.MAX_LIMIT`` (1-500), so a page size
+    outside that window is a request-validation ``422`` naming ``limit`` before the handler
+    runs, never a silently resized page. ``level`` is not pre-validated, so an unknown
+    spelling matches no rows instead of being refused. An empty result is ``200`` with
     ``{"items": [], "next_cursor": null}``, never a 404 or a 500.
 
     The rate limit is the dependency and not a check in this body: sixty searches a minute

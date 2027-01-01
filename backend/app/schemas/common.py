@@ -13,10 +13,18 @@ import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Annotated, Any
+from typing import Annotated, Any, Final
 
 from email_validator import EmailNotValidError, validate_email
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+)
 
 __all__ = [
     "ULID",
@@ -31,6 +39,7 @@ __all__ = [
     "UtcDatetime",
     "new_ulid",
     "validate_email_address",
+    "validated_host_id",
 ]
 
 
@@ -320,6 +329,43 @@ def new_ulid(*, now: datetime | None = None) -> str:
 # The canonical ULID spelling: 26 characters of the Crockford alphabet, which
 # excludes I, L, O and U. Used for hosts.id and every host_id in a payload.
 ULID = Annotated[str, StringConstraints(pattern=r"^[0-9A-HJKMNP-TV-Z]{26}$")]
+
+# One adapter for the ULID pattern, shared by every caller: building it per
+# request would recompile the pattern on every host-id path parameter and every
+# entry of a host_ids query selection.
+_ULID_ADAPTER: TypeAdapter[str] = TypeAdapter(ULID)
+
+# The fixed message a malformed host id is refused with, whichever parameter
+# carried it. It names the rule and never the rejected text.
+_HOST_ID_RULE: Final[str] = "host_id must be a 26-character uppercase ULID"
+
+
+def validated_host_id(value: str) -> str:
+    """Return ``value`` when it can name a host, or refuse it ``422 invalid_host_id``.
+
+    Plan 0.7.2 fixes ``hosts.id`` as a 26-character uppercase ULID, so a value
+    of any other shape cannot name a host: it is refused with ``422`` and the
+    ``invalid_host_id`` code rather than looked up and answered as
+    ``not_found``. One malformed identifier therefore has one validation
+    semantic wherever it arrives — a host-id path parameter and an entry of the
+    ``host_ids`` query selection both call this gate — while a well-formed ULID
+    that names no row stays ``404 not_found``, because shape and existence are
+    different claims.
+
+    The message is fixed text and the rejected value is never echoed in
+    ``details``: the refused string is caller-supplied, and a refusal is not a
+    place to reflect it back. This is the one gate every host-id path parameter
+    calls before any lookup, so no router can compare a column against a value
+    the database would reject.
+    """
+    try:
+        return _ULID_ADAPTER.validate_python(value)
+    except ValidationError as error:
+        raise AppError(
+            code=ErrorCode.invalid_host_id,
+            message=_HOST_ID_RULE,
+            status_code=422,
+        ) from error
 
 
 def _require_aware(value: datetime) -> datetime:

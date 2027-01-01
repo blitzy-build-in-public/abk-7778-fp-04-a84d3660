@@ -70,12 +70,13 @@ from sqlalchemy.ext.asyncio import (
 from starlette.exceptions import WebSocketException
 
 from app.agent_hub.protocol import Frame, FrameType
+from app.api import deps as deps_module
 from app.api import routes_containers
 from app.api.deps import REFRESH_COOKIE_NAME
 from app.db.models import HostAction, User
 from app.db.session import get_session
 from app.schemas.common import AppError, ErrorCode
-from app.security.ratelimit import HOST_ACTIONS_PER_USER
+from app.security.ratelimit import HOST_ACTIONS_PER_USER, Limiter
 from app.security.tickets import TicketResource, tickets
 from app.services import actions, realtime
 from tests.conftest import (
@@ -478,6 +479,35 @@ async def test_an_unknown_host_is_404_and_names_no_agent_frame(
     assert _ops(registry) == []
 
 
+async def test_a_malformed_host_id_is_422_invalid_host_id_and_names_no_agent_frame(
+    client: httpx.AsyncClient,
+    database: _Database,
+    registry: FakeAgentRegistry,
+    viewer_headers: dict[str, str],
+) -> None:
+    """A path id that is not a ULID answers ``422 invalid_host_id`` before any host frame.
+
+    One malformed identifier has one validation semantic on every route (plan 0.7.2): this
+    is the same refusal a malformed ``host_ids`` selection gives, with the fixed message and
+    no echo of the rejected text, and the host's agent is never asked.
+    """
+    malformed = "not-an-ulid"
+
+    response = await client.request(
+        "GET",
+        f"/api/v1/hosts/{malformed}/containers",
+        headers=viewer_headers,
+    )
+
+    assert response.status_code == 422
+    code, details = _envelope_violations(response)
+    assert code == "invalid_host_id"
+    assert details == {}
+    assert response.json()["error"]["message"] == "host_id must be a 26-character uppercase ULID"
+    assert malformed not in response.text
+    assert _ops(registry) == []
+
+
 async def test_an_offline_agent_answers_503_rather_than_an_empty_inventory(
     client: httpx.AsyncClient,
     database: _Database,
@@ -718,8 +748,17 @@ async def test_the_action_rate_limit_answers_429_with_retry_after(
     database: _Database,
     registry: FakeAgentRegistry,
     operator_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Thirty host actions a minute per user (plan 0.7.3); the thirty-first is refused."""
+    """Thirty host actions a minute per user (plan 0.7.3); the thirty-first is refused.
+
+    The limiter refills continuously — half a token a second for this budget — so a burst of
+    thirty requests that takes two seconds over HTTP refills a token as it runs and would
+    admit the thirty-first. Its clock is pinned here, the seam the other limit tests in this
+    suite use, so only the count decides the answer and a slow host cannot refill a token
+    mid-test.
+    """
+    monkeypatch.setattr(deps_module, "limiter", Limiter(clock=lambda: 1_000.0))
     for _ in range(HOST_ACTIONS_PER_USER[0]):
         registry.expect("docker.start", {"container": _LISTED})
     headers = operator_headers

@@ -95,7 +95,8 @@ service's own page bound applies.
 Errors
 ------
 Every failure a handler raises is an :class:`app.schemas.common.AppError` and none is a
-:class:`fastapi.HTTPException`: ``not_found`` at ``404`` for a host, a target or a
+:class:`fastapi.HTTPException`: ``invalid_host_id`` at ``422`` for a host id that is not
+a 26-character uppercase ULID, ``not_found`` at ``404`` for a host, a target or a
 deployment id that names no row, ``validation_error`` at ``422`` for a ``status`` filter
 outside the vocabulary, ``invalid_range`` at ``422`` for an unparseable or inverted
 window, and whatever ``app.services.deployments`` raises — ``conflict`` at ``409`` for a
@@ -137,7 +138,7 @@ from app.api.routes_hosts import push_config_sync
 from app.db.models import Deployment, DeploymentStatus, DeploymentTarget, Host
 from app.db.session import session_scope
 from app.influx.queries import parse_window
-from app.schemas.common import AppError, ErrorCode, ErrorEnvelope
+from app.schemas.common import AppError, ErrorCode, ErrorEnvelope, validated_host_id
 from app.schemas.deployments import (
     DeploymentAccepted,
     DeploymentCreate,
@@ -350,7 +351,14 @@ def _deployment_not_found(deployment_id: int) -> AppError:
 
 
 async def _get_host(session: AsyncSession, host_id: str) -> Host:
-    """Return the host row ``host_id`` names, or refuse with ``404 not_found``."""
+    """Return the host row ``host_id`` names, or refuse with ``404 not_found``.
+
+    ``host_id`` passes :func:`app.schemas.common.validated_host_id` first, so a value that
+    is not a 26-character uppercase ULID answers ``422 invalid_host_id`` with a fixed
+    message rather than reaching a column comparison; a well-formed id naming no row stays
+    ``404 not_found``.
+    """
+    host_id = validated_host_id(host_id)
     host = await session.get(Host, host_id)
     if host is None:
         raise _host_not_found(host_id)

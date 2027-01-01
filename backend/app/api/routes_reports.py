@@ -24,9 +24,14 @@ that already owns it:
   (``?host_ids=<ulid>&host_ids=<ulid>``). A blank or whitespace-only entry is read as an
   absent filter — ``?host_ids=`` is what a form and several HTTP clients emit for a field
   left unset — and a selection with no usable entry at all is ``None``, which the service
-  reads as the whole fleet. Validation of each remaining entry is the service's: a
-  malformed id is ``invalid_host_id`` 422 and a well-formed id naming no host is
-  ``not_found`` 404.
+  reads as the whole fleet. The key is bounded at the declaration with
+  ``Query(max_length=sla.MAX_SELECTED_HOSTS)``, so more than 500 repeated entries are
+  refused by the request validator as the uniform ``validation_error`` 422 envelope before
+  the handler runs; the service applies the same ceiling to the deduplicated selection,
+  so a shorter list naming more than that many distinct hosts is ``validation_error`` 422
+  with ``details={"max_selected_hosts": 500}``. Validation of each remaining entry is the
+  service's: a malformed id is ``invalid_host_id`` 422 and a well-formed id naming no host
+  is ``not_found`` 404.
 * **The report itself** — availability from the availability intervals, incident counts,
   MTTA/MTTR, the fleet roll-up, the optional InfluxDB reconciliation count and the
   incident timeline — is computed by :func:`app.services.sla.report` and returned exactly
@@ -42,10 +47,11 @@ echoing the two concrete instants the request resolved to and ``target`` the per
 ``meets_target`` and ``hosts_below_target`` were judged against.
 
 Errors use the uniform :class:`app.schemas.common.AppError` envelope and nothing else:
-``invalid_range`` (422) for the window, ``validation_error`` (422) for the target,
-``invalid_host_id`` (422) for a malformed host id and ``not_found`` (404) for a host id
-that names no host. An InfluxDB outage is not one of them: the reconciliation figure is
-reported as ``null`` and the report still answers ``200`` from PostgreSQL (plan 0.4.6).
+``invalid_range`` (422) for the window, ``validation_error`` (422) for the target or an
+over-wide host selection, ``invalid_host_id`` (422) for a malformed host id and
+``not_found`` (404) for a host id that names no host. An InfluxDB outage is not one of
+them: the reconciliation figure is reported as ``null`` and the report still answers
+``200`` from PostgreSQL (plan 0.4.6).
 
 ``GET /api/v1/incidents`` is deliberately not registered here. The timeline it publishes is
 built once, in :func:`app.services.sla.timeline`, and served by
@@ -110,7 +116,10 @@ def _selected_host_ids(host_ids: list[str] | None) -> list[str] | None:
         },
         422: {
             "model": ErrorEnvelope,
-            "description": "The window, the target or a host id is not a valid request.",
+            "description": (
+                "The window, the target, a host id or an over-wide host selection is not a "
+                f"valid request; at most {sla.MAX_SELECTED_HOSTS} host_ids entries are accepted."
+            ),
         },
     },
 )
@@ -131,10 +140,11 @@ async def read_sla_report(
     host_ids: Annotated[
         list[str] | None,
         Query(
+            max_length=sla.MAX_SELECTED_HOSTS,
             description=(
-                "Limit the report to these hosts (repeat the key for several); "
-                "omit it for the whole fleet."
-            )
+                "Limit the report to these hosts (repeat the key for several, at most "
+                f"{sla.MAX_SELECTED_HOSTS}); omit it for the whole fleet."
+            ),
         ),
     ] = None,
     target: Annotated[
@@ -152,8 +162,12 @@ async def read_sla_report(
     the last seven days, ``from`` accepts a relative look-back or an ISO-8601 timestamp and
     ``to`` an ISO-8601 timestamp — and is answered as the half-open range ``[from, to)``.
     Blank ``host_ids`` entries are dropped and a selection with none left reads as the
-    whole fleet; every remaining entry is validated by the service, which refuses a
-    malformed id as ``invalid_host_id`` 422 and an id naming no host as ``not_found`` 404.
+    whole fleet; more than ``sla.MAX_SELECTED_HOSTS`` repeated entries are refused by the
+    request validator as ``validation_error`` 422 before this handler runs, and every
+    remaining entry is validated by the service, which refuses a malformed id as
+    ``invalid_host_id`` 422, a selection naming more than that many distinct hosts once
+    duplicates collapse as ``validation_error`` 422 with
+    ``details={"max_selected_hosts": ...}``, and an id naming no host as ``not_found`` 404.
 
     The window echoed in the response is the one the request resolved to, so a relative
     ``from=-7d`` comes back as concrete timestamps, and ``target`` is the percentage each

@@ -107,9 +107,12 @@ class HealthReport(BaseModel):
     - ``database``: PostgreSQL reachability.
     - ``influx``: time-series reachability, and the reason when a bucket or a rollup
       task is missing.
-    - ``agent_channels``: the control-channel registry; ``detail`` carries a count such
-      as ``"3 connected"``, and ``ok`` is ``False`` with ``"channel sweep failed"``
-      appended when the registry's last channel sweep failed.
+    - ``agent_channels``: the control-channel registry; on ``GET /api/v1/system/health``
+      ``detail`` carries a count such as ``"3 connected"``, and ``ok`` is ``False`` with
+      ``"channel sweep failed"`` appended when the registry's last channel sweep failed.
+      The unauthenticated ``GET /healthz`` carries no count: ``detail`` is ``None`` while
+      healthy and the fixed ``"channel sweep failed"`` sentence alone when the sweep
+      failed.
     - ``workers``: the background loops, the two ingest stages and the ``notifications``
       dispatcher, ``ok=False`` when any job's ``last_error`` is set, with the per-job
       detail in ``jobs``.

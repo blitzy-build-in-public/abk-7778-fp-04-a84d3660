@@ -48,6 +48,7 @@ from app.db.models import (
     HostStatusEvent,
 )
 from app.schemas.common import AppError, ErrorCode
+from app.services import sla
 from tests.conftest import FakeInflux
 
 pytestmark = pytest.mark.integration
@@ -58,6 +59,12 @@ STOP = START + timedelta(hours=1)
 
 # A host id in the canonical 26-character ULID shape that names no row in the test schema.
 UNKNOWN_HOST_ID = "01BX5ZZKBKACTAV9WEVGEMMVRZ"
+
+
+def _unknown_host_id(index: int) -> str:
+    """Return the ``index``-th well-formed ULID that names no row in the test schema."""
+    return f"{UNKNOWN_HOST_ID[:-4]}{index:04d}"
+
 
 # The value seeded on the firing alert events: it must never appear in a timeline summary.
 CANARY_VALUE = 123.5
@@ -689,6 +696,48 @@ async def test_unknown_host_id_is_not_found(
     error = response.json()["error"]
     assert error["code"] == "not_found"
     assert error["details"] == {"host_ids": [UNKNOWN_HOST_ID]}
+
+
+async def test_host_ids_selection_is_capped_at_the_route_declaration(
+    seeded: _Seeded,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+) -> None:
+    """One ``host_ids`` entry past the ceiling is 422; exactly the ceiling is not.
+
+    The route bounds the repeated key with ``Query(max_length=sla.MAX_SELECTED_HOSTS)``, so
+    one entry past the ceiling is refused by the request validator as the uniform
+    ``validation_error`` envelope before the handler runs. A selection of exactly the
+    ceiling passes that bound and reaches the host lookup, where these unknown ids are
+    ``not_found`` 404: the request never answers a 422 or the 500 an unbounded list would
+    drive past the driver's per-statement parameter ceiling.
+    """
+    over = await client.get(
+        "/api/v1/reports/sla",
+        params=[
+            *_params().items(),
+            *[("host_ids", _unknown_host_id(index)) for index in range(sla.MAX_SELECTED_HOSTS + 1)],
+        ],
+        headers=viewer_headers,
+    )
+
+    assert over.status_code == 422
+    error = over.json()["error"]
+    assert error["code"] == "validation_error"
+    assert "at most 500 items" in error["details"]["fields"]["host_ids"]
+
+    at_ceiling = await client.get(
+        "/api/v1/reports/sla",
+        params=[
+            *_params().items(),
+            *[("host_ids", _unknown_host_id(index)) for index in range(sla.MAX_SELECTED_HOSTS)],
+        ],
+        headers=viewer_headers,
+    )
+
+    assert at_ceiling.status_code not in (422, 500)
+    assert at_ceiling.status_code == 404
+    assert at_ceiling.json()["error"]["code"] == "not_found"
 
 
 async def test_inverted_window_is_invalid_range(

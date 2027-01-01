@@ -300,7 +300,7 @@ function hostSelect(): HTMLElement {
 /**
  * Waits until the picker has listed every host in the fleet fixture. The option
  * count is not asserted here: a case whose URL names a host the fleet list does
- * not carry gets one extra option for it, and that case checks it itself.
+ * not carry checks for itself that the picker offers no option for it.
  */
 async function waitForHostOptions(): Promise<void> {
   await waitUntil(() => {
@@ -457,6 +457,7 @@ describe('AppShell — the host scope picker', () => {
     readonly route: string;
     readonly hostId: string;
     readonly optionName: string;
+    readonly absentOptionName?: string;
   }>([
     {
       name: 'decodes a percent-encoded host id',
@@ -467,21 +468,25 @@ describe('AppShell — the host scope picker', () => {
     },
     {
       // A malformed escape would throw out of `decodeURIComponent` mid-render;
-      // the raw segment is what the picker shows instead of the shell crashing.
-      name: 'falls back to the raw segment when the escape is malformed',
+      // the raw segment stays in the route, and once the fleet list has
+      // answered without it the picker shows "All hosts" rather than offering
+      // the id the path carries.
+      name: 'keeps the raw segment in the route and out of the host picker when the escape is malformed',
       route: '/hosts/%ZZ/metrics',
-      hostId: '%ZZ',
-      // A host the fleet list does not carry still gets its own option, so the
-      // control shows the host the path names instead of falling back to "All
-      // hosts" and silently changing the scope.
-      optionName: '%ZZ',
+      hostId: '',
+      optionName: 'All hosts',
+      absentOptionName: '%ZZ',
     },
-  ])('$name', async ({ route, hostId, optionName }) => {
+  ])('$name', async ({ route, hostId, optionName, absentOptionName }) => {
     mountShell(route);
     await waitForHostOptions();
 
     expect(hostSelect()).toHaveValue(hostId);
     expect(within(hostSelect()).getByRole('option', { name: optionName })).toBeInTheDocument();
+    if (absentOptionName !== undefined) {
+      expect(screen.getByText(`path ${route}`)).toBeInTheDocument();
+      expect(within(hostSelect()).queryByRole('option', { name: absentOptionName })).toBeNull();
+    }
   });
 
   it('renders only the Host control — no label filter and no host search', async () => {

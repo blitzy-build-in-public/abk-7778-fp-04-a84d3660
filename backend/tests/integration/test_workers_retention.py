@@ -2,10 +2,11 @@
 
 What is asserted here is the database's behaviour, which no double can show: which rows
 each window of plan 0.4.4 deletes and which it keeps, the rollback-target exception on
-``deployments``, the bounded 10,000-row ``DELETE`` statements, one savepoint per table so
-a failing table leaves the others pruned, the ``job_runs`` upsert that makes a second run
-in the same hour a refresh rather than a unique-constraint error, and the whole-partition
-drop delegated to ``app.services.logs``.
+``deployments``, the newest-health-event exception on ``services_health_events``, the
+bounded 10,000-row ``DELETE`` statements, one savepoint per table so a failing table
+leaves the others pruned, the ``job_runs`` upsert that makes a second run in the same
+hour a refresh rather than a unique-constraint error, and the whole-partition drop
+delegated to ``app.services.logs``.
 
 The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
 migrations build, with the ``log_entries`` partition helper migration ``0002`` installs, and
@@ -52,8 +53,9 @@ from app.db.models import (
     Session,
     User,
 )
+from app.schemas.agent import InventoryBlock, ListeningPort, ProcessInfo
 from app.services import deployments as deployments_service
-from app.services import logs
+from app.services import discovery, logs, realtime
 from app.workers import retention
 from app.workers.retention import BATCH_SIZE, enforce, run
 
@@ -457,6 +459,137 @@ async def test_an_interval_that_started_before_the_cutoff_and_closed_inside_it_s
         open_interval,
     }
     assert expired not in set((await session.scalars(sa.select(HostStatusEvent.id))).all())
+
+
+async def test_the_only_health_event_of_a_long_healthy_service_survives_and_stays_current(
+    database: _Database,
+) -> None:
+    """A service healthy past the window keeps its newest event, so its status stays ``ok``.
+
+    ``services_health_events`` is a transition log — discovery appends a row only when the
+    status changes — and the current status is read from the newest row alone, so deleting
+    that row would make ``GET /services`` answer ``unknown`` with no ``last_check`` until
+    the next report saw ``unknown`` differ from ``ok`` and appended a spurious transition
+    plus a ``service.health`` envelope the host never made. The only event here is older
+    than the 30-day window: it must survive, the service must still read ``ok``, and the
+    unchanged report that follows must append nothing.
+    """
+    session = database.session
+    host_id = database.host_id
+    service_id = await _insert(
+        session,
+        Service,
+        host_id=host_id,
+        signature="nginx",
+        display_name="nginx",
+        first_seen_at=NOW - timedelta(days=45),
+        last_seen_at=NOW - timedelta(days=1),
+    )
+    only_event = await _insert(
+        session,
+        ServiceHealthEvent,
+        service_id=service_id,
+        status="ok",
+        latency_ms=4,
+        detail="present",
+        created_at=NOW - timedelta(days=45),
+    )
+    await session.commit()
+
+    results = {result.table: result for result in await enforce(session, now=NOW)}
+
+    assert results["services_health_events"].status == "ok"
+    assert results["services_health_events"].deleted == 0
+    assert (await session.scalars(sa.select(ServiceHealthEvent.id))).all() == [only_event]
+
+    (listed,) = await discovery.list_services(session, host_id=host_id)
+    assert (listed.status, listed.service.status) == ("ok", "ok")
+    assert listed.last_check == NOW - timedelta(days=45)
+
+    # The next report finds the same healthy service and must change nothing: no event, no
+    # transition and no ``service.health`` envelope.
+    host = await session.get(Host, host_id)
+    assert host is not None
+    hub = realtime.hub
+    hub.mark_host_known(host_id)
+    subscriber = hub.register(object(), database.user_id, "operator", now=NOW)
+    assert await hub.subscribe(subscriber, [f"host:{host_id}"]) == [f"host:{host_id}"]
+    transitions = await discovery.apply_inventory(
+        session,
+        host,
+        InventoryBlock(
+            hostname="web-1",
+            listening_ports=[
+                ListeningPort(protocol="tcp", address="127.0.0.1", port=80, pid=21, process="nginx")
+            ],
+            processes=[ProcessInfo(pid=21, name="nginx")],
+            systemd=False,
+        ),
+        now=NOW,
+    )
+    await session.commit()
+
+    assert transitions == []
+    assert [envelope.type for envelope in subscriber.drain()] == []
+    assert await _count(session, ServiceHealthEvent) == 1
+    assert (await session.scalars(sa.select(ServiceHealthEvent.id))).all() == [only_event]
+    refreshed = await session.get(Service, service_id)
+    assert refreshed is not None
+    assert refreshed.last_seen_at == NOW
+
+
+async def test_older_health_transitions_age_out_while_the_newest_event_survives(
+    database: _Database,
+) -> None:
+    """A history older than the window keeps only its newest event — the one read as current.
+
+    The newest row is the one ``list_services`` answers ``status`` from, ordered ``created_at
+    DESC, id DESC``, so two events sharing an instant are separated by the identity and the
+    survivor is the row the read side picks. The service answers the same before and after
+    the prune.
+    """
+    session = database.session
+    service_id = await _insert(
+        session,
+        Service,
+        host_id=database.host_id,
+        signature="redis",
+        display_name="Redis",
+    )
+    oldest = await _insert(
+        session,
+        ServiceHealthEvent,
+        service_id=service_id,
+        status="ok",
+        created_at=NOW - timedelta(days=40),
+    )
+    tied_earlier = await _insert(
+        session,
+        ServiceHealthEvent,
+        service_id=service_id,
+        status="down",
+        created_at=NOW - timedelta(days=32),
+    )
+    newest = await _insert(
+        session,
+        ServiceHealthEvent,
+        service_id=service_id,
+        status="ok",
+        created_at=NOW - timedelta(days=32),
+    )
+    await session.commit()
+
+    before = await discovery.list_services(session, host_id=database.host_id)
+    results = {result.table: result for result in await enforce(session, now=NOW)}
+    after = await discovery.list_services(session, host_id=database.host_id)
+
+    assert results["services_health_events"].deleted == 2
+    surviving = set((await session.scalars(sa.select(ServiceHealthEvent.id))).all())
+    assert surviving == {newest}
+    assert {oldest, tied_earlier}.isdisjoint(surviving)
+    expected = [("ok", NOW - timedelta(days=32))]
+    assert [(item.status, item.last_check) for item in before] == expected
+    assert [(item.status, item.last_check) for item in after] == expected
 
 
 async def test_retention_keeps_every_rollback_target_rollback_target_reads(

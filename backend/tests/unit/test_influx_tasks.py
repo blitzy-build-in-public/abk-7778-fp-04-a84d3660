@@ -32,27 +32,30 @@ ORG = "fleetview"
 
 # The rendered bodies byte for byte, spelled out rather than rebuilt from the module's
 # own constants, so a change to the template fails here instead of agreeing with itself.
-# The look-back is one duration literal per task: Flux supports neither duration +
-# duration nor duration - duration, so ``-task.every - 1m`` fails every run with
-# "duration is not Subtractable" and the rollup buckets stay empty.
+# The look-back is one duration literal per task equal to its ``every``, so the range
+# starts on the epoch grid at the scheduled instant and covers the last complete window;
+# Flux supports neither duration + duration nor duration - duration, so
+# ``-task.every - 1m`` fails every run with "duration is not Subtractable". Each
+# ``aggregateWindow`` labels its result with the window's start, so the stored point
+# carries the timestamp of the window it summarises.
 EXPECTED_RAW_TO_5M = (
     'option task = {name: "raw_to_5m", every: 5m, offset: 1m}\n'
     "\n"
     'from(bucket: "fleetview_raw")\n'
-    "    |> range(start: -6m)\n"
+    "    |> range(start: -5m)\n"
     '    |> filter(fn: (r) => r._measurement == "cpu" or r._measurement == "mem" or '
     'r._measurement == "disk" or r._measurement == "net")\n'
-    "    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n"
+    '    |> aggregateWindow(every: 5m, fn: mean, timeSrc: "_start", createEmpty: false)\n'
     '    |> to(bucket: "fleetview_5m", org: "fleetview")'
 )
 EXPECTED_5M_TO_1H = (
     'option task = {name: "5m_to_1h", every: 1h, offset: 5m}\n'
     "\n"
     'from(bucket: "fleetview_5m")\n'
-    "    |> range(start: -65m)\n"
+    "    |> range(start: -1h)\n"
     '    |> filter(fn: (r) => r._measurement == "cpu" or r._measurement == "mem" or '
     'r._measurement == "disk" or r._measurement == "net")\n'
-    "    |> aggregateWindow(every: 1h, fn: mean, createEmpty: false)\n"
+    '    |> aggregateWindow(every: 1h, fn: mean, timeSrc: "_start", createEmpty: false)\n'
     '    |> to(bucket: "fleetview_1h", org: "fleetview")'
 )
 EXPECTED_BODIES = (EXPECTED_RAW_TO_5M, EXPECTED_5M_TO_1H)
@@ -74,7 +77,7 @@ _BLANK_ORGS = [
     pytest.param("\t", id="tab"),
 ]
 
-# One Flux duration literal and its length in nanoseconds, for the every + offset check.
+# One Flux duration literal and its length in nanoseconds, for the lookback == every check.
 _FLUX_DURATION = re.compile(r"(?P<count>\d+)(?P<unit>ns|us|ms|s|m|h|d|w)")
 _UNIT_NANOSECONDS = {
     "ns": 1,
@@ -135,19 +138,40 @@ def test_definitions_hold_the_two_tasks_in_rollup_order() -> None:
     assert MEASUREMENTS == ("cpu", "mem", "disk", "net")
 
 
-def test_lookback_is_one_duration_literal_equal_to_every_plus_offset() -> None:
-    """Assertion 2: the look-back is a single literal holding every + offset.
+def test_lookback_is_one_duration_literal_equal_to_every() -> None:
+    """Assertion 2: the look-back is a single literal equal to ``every``.
 
-    Flux has no duration arithmetic, so the offset is folded into one literal per
-    definition rather than rendered as ``-task.every - <offset>``.
+    Flux has no duration arithmetic, so the look-back is one literal per definition
+    rather than ``-task.every - <offset>``; holding it equal to ``every`` is what starts
+    the range on the epoch grid at the scheduled instant instead of a minute or five
+    minutes into the previous window.
     """
-    assert [definition.lookback for definition in TASK_DEFINITIONS] == ["6m", "65m"]
+    assert [definition.lookback for definition in TASK_DEFINITIONS] == ["5m", "1h"]
     for definition in TASK_DEFINITIONS:
-        assert _duration_ns(definition.lookback) == (
-            _duration_ns(definition.every) + _duration_ns(definition.offset)
-        )
+        assert _duration_ns(definition.lookback) == _duration_ns(definition.every)
         body = definition.render(BUCKETS, org=ORG)
         assert f"    |> range(start: -{definition.lookback})\n" in body
+
+
+def test_each_task_ranges_over_its_every_and_labels_points_by_their_window_start() -> None:
+    """Assertion 2: aligned range, start-labelled windows, no empty windows.
+
+    ``now()`` in a task is the scheduled instant, which sits on the ``every`` boundary, so
+    a range of ``every`` summarises exactly the last complete window; and
+    ``timeSrc: "_start"`` stamps each stored point with that window's start rather than
+    its stop, which is what lets ``5m_to_1h`` read one whole hour.
+    """
+    for definition in TASK_DEFINITIONS:
+        body = definition.render(BUCKETS, org=ORG)
+        assert _duration_ns(definition.lookback) == _duration_ns(definition.every)
+        assert f"    |> range(start: -{definition.every})\n" in body
+        aggregate = (
+            f"    |> aggregateWindow(every: {definition.window}, fn: mean, "
+            'timeSrc: "_start", createEmpty: false)'
+        )
+        assert aggregate in body.splitlines()
+        assert 'timeSrc: "_stop"' not in body
+        assert "createEmpty: true" not in body
 
 
 def test_no_rendered_body_uses_duration_arithmetic() -> None:
@@ -189,6 +213,7 @@ def test_rendered_bodies_keep_the_single_to_and_no_empty_windows() -> None:
         assert "createEmpty: true" not in body
         assert "true" not in body
         assert ", true" not in body
+        assert 'timeSrc: "_start"' in body
         assert body.count("aggregateWindow(") == 1
         for measurement in ("cpu", "mem", "disk", "net"):
             assert f'r._measurement == "{measurement}"' in body

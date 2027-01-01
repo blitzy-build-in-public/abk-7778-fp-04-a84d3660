@@ -25,11 +25,15 @@
  * 6. Re-submitting the same first-page search refetches in place with the same
  *    parameters: the window is re-measured at submit, and at a fixed clock it is
  *    the one already on screen.
- * 7. A disabled source says no new lines are collected and mounts no tail panel;
- *    a viewer reads the tail gate's role reason, mints no ticket and opens no
- *    socket, while an operator's tail panel does mount for an enabled source.
+ * 7. Opening the tab starts no tail: no ticket is minted and no socket opened
+ *    until the operator picks an enabled source and presses Start live tail.
+ *    Stop ends the panel and keeps the pick; a host with no enabled source says
+ *    there is nothing to tail while its stored lines stay searchable, and a
+ *    viewer reads the gate's role reason and mints no ticket or socket.
  * 8. A failed later page shows its error beside the lines already on screen, and
  *    Retry re-reads the same cursor.
+ * 9. An empty answer names the query, level and window it searched rather than
+ *    the viewer's generic line, and offers Clear search when it was narrowed.
  *
  * Determinism (AAP 0.14.2): every case installs its own fetch stub from
  * `src/test/render.tsx` and renders through `renderWithProviders` inside a fresh
@@ -39,7 +43,7 @@
  * duration read from the wall clock, and nothing reaches the network.
  */
 import { act, fireEvent, screen, within } from '@testing-library/react';
-import { Route, Routes } from 'react-router';
+import { Link, Route, Routes } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { QueryClient } from '@tanstack/react-query';
 
@@ -63,7 +67,7 @@ import type {
   StubResponse,
   WebSocketFakeRegistry,
 } from '../../test/render';
-import { LogsTab } from './LogsTab';
+import { LogsTab, zeroResultMessage } from './LogsTab';
 
 /* ============================================================================
  * Fixtures
@@ -138,6 +142,19 @@ const SOURCE_AUTH: LogSource = {
   last_seen_size: null,
 };
 
+/**
+ * A second enabled source: the tail picker can offer more than one, so a
+ * source change while a stream runs is exercisable.
+ */
+const SOURCE_API: LogSource = {
+  id: 9,
+  name: 'api',
+  path: '/var/log/api.log',
+  allowed_root: '/var/log',
+  enabled: true,
+  last_seen_size: 2048,
+};
+
 /** The first page: newest first, as the API orders it (`ts DESC, id DESC`). */
 const FIRST_ROW: LogEntry = {
   id: 9002,
@@ -195,8 +212,12 @@ const VIEWER: AuthUser = { id: 3, email: ['viewer', 'fleetview.local'].join('@')
 const NO_HOST_MESSAGE = 'No host selected.';
 const NO_SOURCES_MESSAGE =
   'No log sources are configured on this host. An administrator configures log paths; the agent follows nothing else.';
-const DISABLED_SOURCE_MESSAGE =
-  'This source is disabled, so no new lines are being collected. Stored lines remain searchable.';
+const TAIL_IDLE_MESSAGE =
+  'Press Start live tail to follow the chosen source live; the tail does not backfill lines written earlier.';
+const TAIL_NO_ENABLED_MESSAGE =
+  'This host has no enabled log sources, so there is nothing to tail. Stored lines remain searchable.';
+const TAIL_REASON_NO_SOURCE = 'Choose a source to tail.';
+const TAIL_REASON_NO_ENABLED_SOURCES = 'This host has no enabled log sources.';
 const SOURCES_CAPTION = 'Log sources';
 const OPERATOR_REASON = 'Requires the operator role';
 
@@ -538,6 +559,16 @@ describe('LogsTab: the stored-lines search', () => {
     ).toEqual(['1h', '6h', '24h', '7d', '30d']);
   });
 
+  it('wires the search input to the class its placeholder tone is styled by', async () => {
+    mountTab();
+
+    await waitUntil(() => {
+      // `LogsTab.css` paints the placeholder from the tokens.css muted tone on
+      // this class: an inline style cannot reach a pseudo-element (AAP 0.6.3).
+      expect(screen.getByLabelText('Search stored lines')).toHaveClass('fv-logs-search-input');
+    });
+  });
+
   it.each([
     {
       name: 'sends the chosen level and the 24-hour window measured at submit',
@@ -594,6 +625,127 @@ describe('LogsTab: the stored-lines search', () => {
     // Same window, same level, same query: the query key did not move, so the
     // second read is the explicit refresh of the page already on screen.
     expect(requests[1]?.toString()).toBe(requests[0]?.toString());
+  });
+
+  it('names the query and window in an empty result and clears the search from there', async () => {
+    let reads = 0;
+    const { stub } = mountTab({
+      'GET /api/v1/logs': () => {
+        reads += 1;
+        return reads === 2 ? pageResponse([], null) : pageResponse([FIRST_ROW], null);
+      },
+    });
+    await waitUntil(() => {
+      expect(renderedLines()).toHaveLength(1);
+    });
+
+    fireEvent.change(screen.getByLabelText('Search stored lines'), {
+      target: { value: 'zzz-no-such-phrase' },
+    });
+    pinClock();
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+
+    const tailored = 'No stored lines match "zzz-no-such-phrase" in the last hour for app.';
+    await waitUntil(() => {
+      expect(screen.getByText(tailored)).toBeInTheDocument();
+    });
+    // The viewer's generic copy is replaced rather than stacked under it, and
+    // the panel keeps the viewer's heading.
+    expect(screen.queryByText('No lines yet')).toBeNull();
+    expect(screen.queryByTestId('log-viewer')).toBeNull();
+    expect(screen.getByRole('heading', { level: 2, name: 'Log output' })).toBeInTheDocument();
+    expect(screen.getByTestId('logs-result-count')).toHaveTextContent('0 lines');
+
+    pinClock();
+    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+
+    await waitUntil(() => {
+      expect(logRequests(stub)).toHaveLength(3);
+    });
+    const cleared = latestSearch(stub);
+    expect(cleared.get('host_id')).toBe(HOST_ID);
+    expect(cleared.get('source_id')).toBe(String(SOURCE_APP.id));
+    // The clear reads the unfiltered last hour again: no q, no level, no cursor.
+    expect(cleared.has('q')).toBe(false);
+    expect(cleared.has('level')).toBe(false);
+    expect(cleared.has('cursor')).toBe(false);
+    expect(cleared.get('from')).toBe(HOUR_WINDOW.from);
+    expect(cleared.get('to')).toBe(HOUR_WINDOW.to);
+
+    await waitUntil(() => {
+      expect(renderedLines()).toHaveLength(1);
+    });
+    expect(screen.queryByText(tailored)).toBeNull();
+    // The draft controls return to the unfiltered defaults with the request.
+    expect(screen.getByLabelText('Search stored lines')).toHaveValue('');
+    expect(screen.getByLabelText('Level')).toHaveValue('all');
+    expect(screen.getByLabelText('Window')).toHaveValue('1h');
+  });
+
+  it('names the source and window when an unfiltered search returns nothing, with no clear action', async () => {
+    const { stub } = mountTab({
+      'GET /api/v1/logs': () => pageResponse([], null),
+    });
+
+    await waitUntil(() => {
+      expect(screen.getByText('No stored lines for app in the last hour.')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('No lines yet')).toBeNull();
+    expect(screen.getByRole('heading', { level: 2, name: 'Log output' })).toBeInTheDocument();
+    expect(screen.getByTestId('logs-result-count')).toHaveTextContent('0 lines');
+    expect(screen.queryByRole('button', { name: 'Clear search' })).toBeNull();
+    expect(logRequests(stub)).toHaveLength(1);
+  });
+});
+
+/* ============================================================================
+ * The empty-result sentence (AAP 0.7.5, 0.14.2)
+ * ========================================================================== */
+
+describe('zeroResultMessage', () => {
+  it.each([
+    {
+      name: 'names the query, the level and the window when both filters are set',
+      source: SOURCE_APP.name,
+      query: 'zzz',
+      level: 'error' as const,
+      range: '1h' as const,
+      expected: 'No stored lines match "zzz" at error level in the last hour for app.',
+    },
+    {
+      name: 'omits the level for the unfiltered level in a longer window',
+      source: SOURCE_APP.name,
+      query: 'zzz',
+      level: 'all' as const,
+      range: '6h' as const,
+      expected: 'No stored lines match "zzz" in the last 6 hours for app.',
+    },
+    {
+      name: 'uses the level option label and singular-free wording without a query',
+      source: SOURCE_APP.name,
+      query: '',
+      level: 'warn' as const,
+      range: '24h' as const,
+      expected: 'No stored lines at warning level in the last 24 hours for app.',
+    },
+    {
+      name: 'names the source and window alone when nothing narrows the search',
+      source: SOURCE_APP.name,
+      query: '',
+      level: 'all' as const,
+      range: '30d' as const,
+      expected: 'No stored lines for app in the last 30 days.',
+    },
+    {
+      name: 'trims the query and falls back to a plain source name when it is blank',
+      source: '   ',
+      query: '  payment-gateway  ',
+      level: 'all' as const,
+      range: '7d' as const,
+      expected: 'No stored lines match "payment-gateway" in the last 7 days for this source.',
+    },
+  ])('$name', ({ source, query, level, range, expected }) => {
+    expect(zeroResultMessage(source, query, level, range)).toBe(expected);
   });
 });
 
@@ -683,8 +835,32 @@ describe('LogsTab: cursor paging', () => {
  * ========================================================================== */
 
 describe('LogsTab: the live tail', () => {
-  it('mounts the tail for an enabled source and replaces it with the disabled-source notice', async () => {
+  it('starts no stream on open, tails the picked source only on Start and stops on Stop', async () => {
     const { stub } = mountTab();
+
+    await waitUntil(() => {
+      expect(screen.getByLabelText('Tail source')).toBeEnabled();
+    });
+    // Opening the tab starts nothing: no ticket, no socket, no panel.
+    expect(tailTickets(stub)).toHaveLength(0);
+    expect(tailSockets()).toHaveLength(0);
+    expect(screen.queryByRole('region', { name: `Live tail for ${SOURCE_APP.name}` })).toBeNull();
+    expect(screen.getByText(TAIL_IDLE_MESSAGE)).toBeInTheDocument();
+
+    // Only the enabled source is offered: the disabled `auth` cannot be tailed.
+    const picker = screen.getByLabelText('Tail source');
+    expect(
+      Array.from((picker as HTMLSelectElement).options).map((option) => option.textContent),
+    ).toEqual(['No source selected', SOURCE_APP.name]);
+    expect(picker).toHaveValue('');
+    // Start names why it is unavailable until a source is picked.
+    expect(screen.getByRole('button', { name: 'Start live tail' })).toBeDisabled();
+    expect(screen.getByText(TAIL_REASON_NO_SOURCE)).toBeInTheDocument();
+
+    fireEvent.change(picker, { target: { value: String(SOURCE_APP.id) } });
+    expect(screen.getByRole('button', { name: 'Start live tail' })).toBeEnabled();
+    expect(screen.queryByText(TAIL_REASON_NO_SOURCE)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Start live tail' }));
 
     await waitUntil(() => {
       expect(
@@ -698,15 +874,157 @@ describe('LogsTab: the live tail', () => {
       resource: 'logs',
       params: { host_id: HOST_ID, source_id: SOURCE_APP.id },
     });
-    expect(tailSockets()).toHaveLength(1);
+    // The socket opens once the ticket promise resolves.
+    await waitUntil(() => {
+      expect(tailSockets()).toHaveLength(1);
+    });
 
-    const table = screen.getByRole('table', { name: SOURCES_CAPTION });
-    fireEvent.click(sourceRow(table, SOURCE_AUTH.name));
+    // A running tail is stopped from the card's actions slot.
+    fireEvent.click(screen.getByRole('button', { name: 'Stop live tail' }));
 
     await waitUntil(() => {
-      expect(screen.getByText(DISABLED_SOURCE_MESSAGE)).toBeInTheDocument();
+      expect(
+        screen.queryByRole('region', { name: `Live tail for ${SOURCE_APP.name}` }),
+      ).toBeNull();
     });
+    expect(screen.queryByRole('button', { name: 'Stop live tail' })).toBeNull();
+    expect(screen.getByText(TAIL_IDLE_MESSAGE)).toBeInTheDocument();
+    // The pick stays chosen so Start can resume it, and stopping minted nothing.
+    expect(screen.getByLabelText('Tail source')).toHaveValue(String(SOURCE_APP.id));
+    expect(screen.getByRole('button', { name: 'Start live tail' })).toBeEnabled();
+    expect(tailTickets(stub)).toHaveLength(1);
+  });
+
+  it('says a host with no enabled source has nothing to tail and mints no ticket', async () => {
+    const { stub } = mountTab({
+      'GET /api/v1/hosts/:id/log-sources': () => ({ body: [SOURCE_AUTH] }),
+    });
+
+    await waitUntil(() => {
+      expect(screen.getByText(TAIL_NO_ENABLED_MESSAGE)).toBeInTheDocument();
+    });
+    const picker = screen.getByLabelText('Tail source');
+    expect(picker).toBeDisabled();
+    expect(
+      Array.from((picker as HTMLSelectElement).options).map((option) => option.textContent),
+    ).toEqual(['No source selected']);
+    expect(screen.getByRole('button', { name: 'Start live tail' })).toBeDisabled();
+    expect(screen.getByText(TAIL_REASON_NO_ENABLED_SOURCES)).toBeInTheDocument();
+    expect(tailTickets(stub)).toHaveLength(0);
+    expect(tailSockets()).toHaveLength(0);
     expect(screen.queryByRole('region', { name: `Live tail for ${SOURCE_AUTH.name}` })).toBeNull();
+    // The disabled source's stored lines stay searchable.
+    await waitUntil(() => {
+      expect(latestSearch(stub).get('source_id')).toBe(String(SOURCE_AUTH.id));
+    });
+  });
+
+  it('offers every enabled source, remounts the stream on a picker change, and leaves the pick to the sources table alone', async () => {
+    const { stub } = mountTab({
+      'GET /api/v1/hosts/:id/log-sources': () => ({ body: [SOURCE_APP, SOURCE_API, SOURCE_AUTH] }),
+    });
+    await waitUntil(() => {
+      expect(screen.getByLabelText('Tail source')).toBeEnabled();
+    });
+
+    fireEvent.change(screen.getByLabelText('Tail source'), {
+      target: { value: String(SOURCE_APP.id) },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Start live tail' }));
+    await waitUntil(() => {
+      expect(
+        screen.getByRole('region', { name: `Live tail for ${SOURCE_APP.name}` }),
+      ).toBeInTheDocument();
+    });
+
+    // Clicking a Log sources row picks the stored-lines source only: the tail
+    // keeps following what its own picker names (AAP 0.7.5 "follow a source").
+    const table = screen.getByRole('table', { name: SOURCES_CAPTION });
+    fireEvent.click(sourceRow(table, SOURCE_API.name));
+    await waitUntil(() => {
+      expect(latestSearch(stub).get('source_id')).toBe(String(SOURCE_API.id));
+    });
+    expect(screen.getByLabelText('Tail source')).toHaveValue(String(SOURCE_APP.id));
+    expect(
+      screen.getByRole('region', { name: `Live tail for ${SOURCE_APP.name}` }),
+    ).toBeInTheDocument();
+
+    // Choosing another enabled source while a stream runs remounts the panel on
+    // it, so the new source never shows the previous one's buffer.
+    fireEvent.change(screen.getByLabelText('Tail source'), {
+      target: { value: String(SOURCE_API.id) },
+    });
+    await waitUntil(() => {
+      expect(
+        screen.getByRole('region', { name: `Live tail for ${SOURCE_API.name}` }),
+      ).toBeInTheDocument();
+    });
+    await waitUntil(() => {
+      const tickets = tailTickets(stub);
+      expect(tickets).toHaveLength(2);
+      expect(tickets[1]?.body).toEqual({
+        resource: 'logs',
+        params: { host_id: HOST_ID, source_id: SOURCE_API.id },
+      });
+    });
+
+    // Picking the empty option ends the stream, as Stop does.
+    fireEvent.change(screen.getByLabelText('Tail source'), { target: { value: '' } });
+    await waitUntil(() => {
+      expect(
+        screen.queryByRole('region', { name: `Live tail for ${SOURCE_API.name}` }),
+      ).toBeNull();
+    });
+    expect(screen.getByText(TAIL_IDLE_MESSAGE)).toBeInTheDocument();
+  });
+
+  it('ends a running tail when the route moves to another host and starts nothing when it returns', async () => {
+    // A source belongs to exactly one host, so a change of host ends the stream
+    // and drops the pick: navigating away and back never resurrects the tail a
+    // fresh Start was not pressed for (plan 0.7.5).
+    const otherHostId = '01J9Z0HOST0000000000000002';
+    const stub = installStub();
+    renderWithProviders(
+      <>
+        <Link to={`/hosts/${otherHostId}/logs`}>go to the other host</Link>
+        <Link to={`/hosts/${HOST_ID}/logs`}>go back</Link>
+        <Routes>
+          <Route path="/hosts/:id/logs" element={<LogsTab />} />
+        </Routes>
+      </>,
+      { route: `/hosts/${HOST_ID}/logs` },
+    );
+
+    await waitUntil(() => {
+      expect(screen.getByLabelText('Tail source')).toBeEnabled();
+    });
+    fireEvent.change(screen.getByLabelText('Tail source'), {
+      target: { value: String(SOURCE_APP.id) },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Start live tail' }));
+    await waitUntil(() => {
+      expect(
+        screen.getByRole('region', { name: `Live tail for ${SOURCE_APP.name}` }),
+      ).toBeInTheDocument();
+    });
+    expect(tailTickets(stub)).toHaveLength(1);
+
+    fireEvent.click(screen.getByText('go to the other host'));
+    await waitUntil(() => {
+      expect(
+        screen.queryByRole('region', { name: `Live tail for ${SOURCE_APP.name}` }),
+      ).toBeNull();
+      expect(screen.getByLabelText('Tail source')).toHaveValue('');
+    });
+
+    fireEvent.click(screen.getByText('go back'));
+    await waitUntil(() => {
+      expect(screen.getByLabelText('Tail source')).toHaveValue('');
+    });
+    expect(
+      screen.queryByRole('region', { name: `Live tail for ${SOURCE_APP.name}` }),
+    ).toBeNull();
+    expect(tailTickets(stub)).toHaveLength(1);
   });
 
   it('names the role the tail requires for a viewer and opens no ticket or socket', async () => {

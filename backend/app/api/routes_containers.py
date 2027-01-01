@@ -103,7 +103,8 @@ duration the operator watched (plan 0.4.3).
 Errors
 ------
 Every HTTP failure is an :class:`app.schemas.common.AppError` and none is a
-:class:`fastapi.HTTPException`: ``not_found`` at ``404`` for a host id that names no
+:class:`fastapi.HTTPException`: ``invalid_host_id`` at ``422`` for a host id that is not
+a 26-character uppercase ULID, ``not_found`` at ``404`` for a host id that names no
 row, ``validation_error`` at ``422`` for a body that fails its model and at ``400`` for
 a container id outside Docker's alphabet or an image reference outside the grammar
 plan 0.4.3 fixes (both refused and audited ``denied``), ``not_found`` at ``404`` for an
@@ -142,7 +143,7 @@ from app.db.models import ActionResult, Host, User
 from app.db.session import session_scope
 from app.schemas.auth import TicketRequest
 from app.schemas.auth import TicketResource as RequestTicketResource
-from app.schemas.common import AppError, ErrorCode, ErrorEnvelope
+from app.schemas.common import AppError, ErrorCode, ErrorEnvelope, validated_host_id
 from app.schemas.containers import (
     ContainerActionRequest,
     ContainerActionResponse,
@@ -266,6 +267,11 @@ def _host_not_found(host_id: str) -> AppError:
 async def _get_host(session: AsyncSession, host_id: str) -> Host:
     """Return the host row ``host_id`` names, or refuse with ``404 not_found``.
 
+    ``host_id`` passes :func:`app.schemas.common.validated_host_id` first: a value that is
+    not a 26-character uppercase ULID answers ``422 invalid_host_id`` with a fixed message
+    rather than reaching a column comparison, while a well-formed id naming no row is the
+    ``404 not_found`` below.
+
     The lookup's read-only transaction is committed before the handler reaches the host's
     agent. The pool is ten connections plus twenty overflow slots with a ten-second checkout
     timeout (``app.db.session``), while the work that follows waits on the agent: a container
@@ -278,6 +284,7 @@ async def _get_host(session: AsyncSession, host_id: str) -> Host:
     The sessionmaker commits with ``expire_on_commit=False``, so the returned row keeps its
     loaded attributes and the handler's own writes open the next transaction.
     """
+    host_id = validated_host_id(host_id)
     host = await session.get(Host, host_id)
     if host is None:
         raise _host_not_found(host_id)

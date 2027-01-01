@@ -65,6 +65,13 @@ Two decisions a reader would otherwise expect to go the other way:
   ``log_sources.enabled`` flag is expressed by
   omission: a disabled source is left out of the pushed list, which the agent
   reads as "stop following it".
+
+Every ``{id}`` path parameter is gated by
+:func:`app.schemas.common.validated_host_id` before any lookup: a value that is
+not a 26-character uppercase ULID (plan 0.7.2) is refused ``422 invalid_host_id``
+with a fixed message that never echoes the rejected text, the same refusal a
+malformed entry of a ``host_ids`` query selection answers, while a well-formed
+id naming no host stays ``404 not_found``.
 """
 
 from __future__ import annotations
@@ -104,7 +111,7 @@ from app.db.models import (
 )
 from app.influx.client import get_influx
 from app.influx.queries import Resolution, metric_query
-from app.schemas.common import AppError, ErrorCode, new_ulid
+from app.schemas.common import AppError, ErrorCode, new_ulid, validated_host_id
 from app.schemas.hosts import (
     AgentTokenResponse,
     HostCreate,
@@ -127,7 +134,7 @@ from app.schemas.logs import LogBackfillRequest, LogBackfillResponse
 from app.schemas.services import ServiceProbeRequest, ServiceProbeResponse
 from app.security.allowlist import validate_log_path
 from app.security.tokens import auth_failures, mint_agent_token
-from app.services import actions, realtime, topology
+from app.services import actions, discovery, realtime, topology
 from app.services import logs as log_service
 
 __all__ = ["push_config_sync", "router"]
@@ -402,7 +409,13 @@ async def _get_host(session: AsyncSession, host_id: str) -> Host:
 
     A single-host write path: the row itself is what the handler mutates, so the
     entity is selected rather than the fleet projection of named columns.
+
+    ``host_id`` passes :func:`app.schemas.common.validated_host_id` first, so an
+    id that is not a 26-character uppercase ULID answers ``422 invalid_host_id``
+    with a fixed message instead of being compared against the column; only a
+    well-formed id that names no row answers ``404 not_found``.
     """
+    host_id = validated_host_id(host_id)
     host = (await session.execute(select(Host).where(Host.id == host_id))).scalar_one_or_none()
     if host is None:
         raise _host_not_found(host_id)
@@ -997,10 +1010,15 @@ async def get_host(
     The summary and the four counts are one statement; the newest sample per
     family is a short read from the time-series store, and a store outage leaves
     ``latest_metrics`` empty rather than failing the summary (plan 0.14.1).
+
+    The path id is gated by :func:`app.schemas.common.validated_host_id` before
+    the read: a malformed id is ``422 invalid_host_id``, while a well-formed id
+    that names no host is ``404 not_found``.
     """
-    found = await _read_host_detail(session, id)
+    host_id = validated_host_id(id)
+    found = await _read_host_detail(session, host_id)
     if found is None:
-        raise _host_not_found(id)
+        raise _host_not_found(host_id)
     host_read, counts = found
     latest = await _latest_metrics(host_read.id)
     return HostDetail(host=host_read, counts=counts, latest_metrics=latest)
@@ -1091,8 +1109,9 @@ async def delete_host(
     the delete so every live tail stream following one of them ends once the
     delete has committed, yielding its ``source removed`` end frame instead of
     holding a socket for a source that no longer exists (plan 0.10.2). The live
-    control channel is closed and the topology cache and the realtime hub's
-    known-host cache forget the host once the delete has committed.
+    control channel is closed and the topology cache, the realtime hub's
+    known-host cache and the discovery module's remembered ports and process names
+    forget the host once the delete has committed.
     """
     host = await _get_host(session, id)
     host_id = host.id
@@ -1129,6 +1148,11 @@ async def delete_host(
     # The topology cache is the registry the graph is built from: without this the
     # deleted host would stay on the map until the process restarted.
     topology.forget_host(host_id)
+    # The ports and process names discovery remembered for the host are process
+    # state, not columns of ``services`` (plan 0.7.2), so the cascade that just
+    # deleted the host's rows does not touch them: without this the deleted host's
+    # detections would stay in the module's bounded map until eviction.
+    discovery.forget_host(host_id)
     # The hub's known-host cache names hosts that exist: a deleted one must stop
     # being a subscribed topic the moment its row is gone.
     realtime.hub.forget_host(host_id)

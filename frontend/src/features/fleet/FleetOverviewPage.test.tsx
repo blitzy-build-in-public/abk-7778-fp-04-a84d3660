@@ -534,20 +534,22 @@ function mountPage(handlers: FetchStubHandlers): PageHarness {
 /**
  * Let the promise chains the screen started settle without moving the clock:
  * the stub answers immediately, so zero-length advances drain the microtask
- * queue and TanStack Query's zero-delay notify timer (AAP 0.14.2).
+ * queue and TanStack Query's zero-delay notify timer (AAP 0.14.2). A non-zero
+ * `advanceMs` is what yields the event loop the real turn a pending dynamic
+ * import waits for.
  */
-async function settle(): Promise<void> {
+async function settle(advanceMs = 0): Promise<void> {
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(advanceMs);
   });
 }
 
 /**
- * Poll `assert` across zero-length clock advances until it stops throwing, so a
- * case waits for the state it describes rather than for a duration. The
- * assertion's own failure is re-thrown once the passes run out.
+ * Poll `assert` across clock advances until it stops throwing, so a case waits
+ * for the state it describes rather than for a duration. The assertion's own
+ * failure is re-thrown once the passes run out.
  */
-async function waitUntil(assert: () => void, passes = 50): Promise<void> {
+async function waitUntil(assert: () => void, passes = 50, advanceMs = 0): Promise<void> {
   for (let pass = 0; ; pass += 1) {
     try {
       assert();
@@ -557,8 +559,19 @@ async function waitUntil(assert: () => void, passes = 50): Promise<void> {
         throw error instanceof Error ? error : new Error(String(error));
       }
     }
-    await settle();
+    await settle(advanceMs);
   }
+}
+
+/**
+ * Waits for a deferred chart (`DeferredCharts`) to appear. Its component sits
+ * behind a dynamic import, whose resolution needs a real event-loop turn that
+ * only a non-zero advance yields — a zero-length `settle()` never gives it one.
+ * One millisecond a pass settles the import while leaving the page's 15-second
+ * tick and its 15-second poll untouched.
+ */
+async function waitForDeferredChart(assert: () => void, passes = 200): Promise<void> {
+  await waitUntil(assert, passes, 1);
 }
 
 /* ============================================================================
@@ -671,13 +684,17 @@ describe('FleetOverviewPage — the fleet it paints', () => {
     expect(within(notReporting).queryByText('web-1')).toBeNull();
 
     // The three consumer panels draw the values their detail reads carried.
-    for (const title of [TOP_CPU_TITLE, TOP_MEMORY_TITLE, TOP_DISK_TITLE]) {
-      const card = panel(title);
-      expect(within(card).getByText('2 hosts in view')).toBeInTheDocument();
-      expect(card.querySelector('svg'), title).not.toBeNull();
-      expect(within(card).getByText('web-1')).toBeInTheDocument();
-      expect(within(card).getByText('db-1')).toBeInTheDocument();
-    }
+    // `FleetBar` mounts once the browser is idle and its chunk has arrived, so
+    // the panels are waited for rather than read on the first paint.
+    await waitForDeferredChart(() => {
+      for (const title of [TOP_CPU_TITLE, TOP_MEMORY_TITLE, TOP_DISK_TITLE]) {
+        const card = panel(title);
+        expect(within(card).getByText('2 hosts in view')).toBeInTheDocument();
+        expect(card.querySelector('svg'), title).not.toBeNull();
+        expect(within(card).getByText('web-1')).toBeInTheDocument();
+        expect(within(card).getByText('db-1')).toBeInTheDocument();
+      }
+    });
 
     // The deployment card names its host from the fleet list, newest first,
     // with the abbreviated revision pair and the recorded duration.
@@ -880,7 +897,7 @@ describe('FleetOverviewPage — top consumers', () => {
       [TOP_DISK_TITLE, ['web-1']],
     ];
     for (const [title, ticks] of expectedTicks) {
-      await waitUntil(() => {
+      await waitForDeferredChart(() => {
         const card = panel(title);
         expect(card.querySelector('svg'), title).not.toBeNull();
         expect(within(card).getByText('3 hosts in view')).toBeInTheDocument();
@@ -1001,8 +1018,9 @@ describe('FleetOverviewPage — host row sparklines', () => {
 
     // web-1's series holds three usable samples, so its row draws the sparkline;
     // db-1's read landed with no series, so its row says `no data` rather than
-    // drawing an empty axis (AAP 0.7.5).
-    await waitUntil(() => {
+    // drawing an empty axis (AAP 0.7.5). Both are deferred charts, so the rows
+    // are waited for.
+    await waitForDeferredChart(() => {
       expect(within(hostTable()).getByRole('img', { name: trendLabel('web-1') })).toBeInTheDocument();
       expect(within(hostTable()).getByRole('group', { name: trendLabel('db-1') })).toHaveTextContent(
         'no data',
@@ -1048,7 +1066,7 @@ describe('FleetOverviewPage — host row sparklines', () => {
 
     // The rows inside the cap carry sparklines, and the one beyond it shows the
     // muted placeholder rather than a `no data` chart: its series was never read.
-    await waitUntil(() => {
+    await waitForDeferredChart(() => {
       expect(within(hostTable()).getAllByRole('img')).toHaveLength(CONSUMER_HOST_LIMIT);
       expect(within(hostTable()).getAllByTitle(NO_TREND_TITLE)).toHaveLength(1);
     });

@@ -97,8 +97,13 @@ class ServiceWithStatus(BaseModel):
 
     service: ServiceRead
     status: ServiceStatus
-    # ``last_check`` is the ``created_at`` of that latest health event, absent
-    # for a service that has never been probed.
+    # ``last_check`` is when discovery last evaluated the service: the backend
+    # receipt time of the host's latest accepted report (``hosts.last_report_at``),
+    # which is the instant every accepted report re-checks the host's services at.
+    # Health events are written only on a status change, so the latest event's
+    # ``created_at`` would stay at the discovery time for a service that stays
+    # healthy; it is used only when the host carries no report yet. Absent for a
+    # service that has never been probed.
     last_check: UtcDatetime | None = None
 
 

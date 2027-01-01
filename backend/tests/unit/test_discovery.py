@@ -228,6 +228,18 @@ class _Result:
         return list(self._rows)
 
 
+def _conflict_columns(conflict: Any) -> tuple[str, ...]:
+    """Return the columns an ``ON CONFLICT`` target names: a constraint or a column list."""
+    if conflict.constraint_target is not None:
+        named = {
+            constraint.name: tuple(column.name for column in constraint.columns)
+            for constraint in Service.__table__.constraints
+            if constraint.name is not None
+        }
+        return named[conflict.constraint_target]
+    return tuple(column.name for column in conflict.inferred_target_elements)
+
+
 class _FakeSession:
     """An in-memory stand-in for the two tables discovery reads and writes."""
 
@@ -237,6 +249,11 @@ class _FakeSession:
         self.statements: list[Any] = []
         self.failure = failure
         self.host_names: dict[str, str] = {HOST_ID: "web-1"}
+        # ``hosts.last_report_at`` per host, which ingest stamps with the receipt moment
+        # of each accepted report in the transaction it runs discovery in. Discovery
+        # never writes the host row, so a test sets it to the instant the report that
+        # last re-checked the host's services arrived at.
+        self.host_last_report_at: dict[str, datetime] = {}
         self._next_service_id = 1
         self._next_event_id = 1
 
@@ -249,19 +266,44 @@ class _FakeSession:
         return self._select(statement)
 
     def _insert(self, statement: Any) -> _Result:
-        values = dict(statement.compile().params)
+        values = {
+            column.name: getattr(bind, "value", bind) for column, bind in statement._values.items()
+        }
         table = statement.table.name
         if table == "services":
-            row = _Row(id=self._next_service_id, **values)
-            self._next_service_id += 1
-            self.services.append(row)
-            return _Result(rows=[row], scalar=row.id)
+            return self._upsert_service(statement, values)
         if table == "services_health_events":
             row = _Row(id=self._next_event_id, **values)
             self._next_event_id += 1
             self.events.append(row)
             return _Result(rows=[row])
         raise AssertionError(f"discovery inserted into an unexpected table: {table}")
+
+    def _upsert_service(self, statement: Any, values: dict[str, Any]) -> _Result:
+        """Apply one ``INSERT ... ON CONFLICT ... DO UPDATE`` the way PostgreSQL 17 does.
+
+        The conflict target is the table's ``UNIQUE NULLS NOT DISTINCT (host_id,
+        signature, unit)`` identity, so a ``None`` unit equals another ``None``. The
+        update writes only the attributes the statement's ``set_`` names, in its order,
+        which is what ``_Row.written`` records; a row the insert created takes the insert
+        values and records no write.
+        """
+        conflict = statement._post_values_clause
+        assert conflict is not None, "discovery inserted a services row without ON CONFLICT"
+        assert _conflict_columns(conflict) == ("host_id", "signature", "unit")
+        identity = tuple(values[name] for name in ("host_id", "signature", "unit"))
+        existing = next(
+            (row for row in self.services if (row.host_id, row.signature, row.unit) == identity),
+            None,
+        )
+        if existing is None:
+            row = _Row(id=self._next_service_id, **values)
+            self._next_service_id += 1
+            self.services.append(row)
+            return _Result(rows=[row], scalar=row.id)
+        for name, bind in conflict.update_values_to_set.items():
+            setattr(existing, name, getattr(bind, "value", bind))
+        return _Result(rows=[existing], scalar=existing.id)
 
     def _select(self, statement: Any) -> _Result:
         descriptions = statement.column_descriptions
@@ -273,9 +315,17 @@ class _FakeSession:
                 key=lambda row: row.id,
             )
             if len(descriptions) > 1:
-                # ``list_services`` joins the host name in: one tuple per row.
+                # ``list_services`` joins the host name and its latest receipt instant
+                # in: one tuple per row.
                 return _Result(
-                    rows=[(row, self.host_names.get(row.host_id, "")) for row in rows],
+                    rows=[
+                        (
+                            row,
+                            self.host_names.get(row.host_id, ""),
+                            self.host_last_report_at.get(row.host_id),
+                        )
+                        for row in rows
+                    ],
                 )
             return _Result(rows=rows)
         if entity is ServiceHealthEvent:
@@ -1170,7 +1220,7 @@ async def test_a_first_report_upserts_one_row_per_matched_service(
     assert [data["signature"] for _topic, _kind, data in published] == ["nginx", "redis"]
 
 
-async def test_a_second_identical_report_writes_no_event_and_touches_only_last_seen(
+async def test_a_second_identical_report_writes_no_event_and_keeps_first_seen(
     fake_session: _FakeSession,
     host: Any,
     published: list[tuple[str, str, dict[str, Any]]],
@@ -1188,10 +1238,11 @@ async def test_a_second_identical_report_writes_no_event_and_touches_only_last_s
     assert published == []
     assert [row.first_seen_at for row in fake_session.services] == [NOW, NOW]
     assert [row.last_seen_at for row in fake_session.services] == [LATER, LATER]
-    # The update set is last_seen_at alone: first_seen_at is never rewritten.
+    # The conflict update sets last_seen_at then display_name and nothing else:
+    # first_seen_at is never rewritten, so each row keeps the moment it was first seen.
     assert [row.written for row in fake_session.services] == [
-        ("last_seen_at",),
-        ("last_seen_at",),
+        ("last_seen_at", "display_name"),
+        ("last_seen_at", "display_name"),
     ]
 
 
@@ -1675,3 +1726,55 @@ async def test_the_read_path_filters_by_signature_and_answers_empty_for_no_match
     filtered = await list_services(fake_session, signature="redis")
     assert [item.service.signature for item in filtered] == ["redis"]
     assert await list_services(fake_session, signature="mysql") == []
+
+
+async def test_last_check_follows_the_hosts_latest_report_while_a_steady_service_keeps_one_event(
+    fake_session: _FakeSession,
+    host: Any,
+    make_inventory: Callable[..., InventoryBlock],
+) -> None:
+    """A healthy service is re-checked every report even though no health event is appended."""
+    inventory = _sim_inventory(make_inventory)
+    await apply_inventory(fake_session, host, inventory, now=NOW)
+    await apply_inventory(fake_session, host, inventory, now=LATER)
+    fake_session.host_last_report_at[HOST_ID] = LATER
+
+    listed = await list_services(fake_session, host_id=HOST_ID)
+
+    assert [(item.service.signature, item.status, item.last_check) for item in listed] == [
+        ("nginx", "ok", LATER),
+        ("redis", "ok", LATER),
+    ]
+    assert len(fake_session.events) == 2
+    assert [item.service.last_seen_at for item in listed] == [LATER, LATER]
+
+
+async def test_last_check_falls_back_to_the_latest_event_for_a_host_with_no_report(
+    fake_session: _FakeSession,
+    host: Any,
+    make_inventory: Callable[..., InventoryBlock],
+) -> None:
+    """A row whose host carries no ``last_report_at`` reads the latest event's instant."""
+    await apply_inventory(fake_session, host, _sim_inventory(make_inventory), now=NOW)
+
+    listed = await list_services(fake_session, host_id=HOST_ID)
+
+    assert [(item.status, item.last_check) for item in listed] == [("ok", NOW), ("ok", NOW)]
+
+
+async def test_last_check_is_absent_for_a_service_with_no_health_event(
+    fake_session: _FakeSession,
+    host: Any,
+    make_inventory: Callable[..., InventoryBlock],
+) -> None:
+    """A never-probed service reads ``unknown`` with no last check, whatever the host reports."""
+    await apply_inventory(fake_session, host, _sim_inventory(make_inventory), now=NOW)
+    fake_session.events.clear()
+    fake_session.host_last_report_at[HOST_ID] = LATER
+
+    listed = await list_services(fake_session, host_id=HOST_ID)
+
+    assert [(item.status, item.last_check) for item in listed] == [
+        ("unknown", None),
+        ("unknown", None),
+    ]

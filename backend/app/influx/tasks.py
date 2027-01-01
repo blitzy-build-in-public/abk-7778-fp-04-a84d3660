@@ -2,11 +2,33 @@
 
 Plan 0.4.4 fixes the shape of the time-series rollups: ``raw_to_5m`` copies
 the four metric families from the raw bucket into the 5-minute bucket with
-``aggregateWindow(every: 5m, fn: mean, createEmpty: false)``, and ``5m_to_1h``
-rolls the 5-minute bucket up to the hourly one the same way. Both definitions
-live here once, and ``app.influx.client.ensure_tasks()`` renders them to create
-or repair the tasks, so a fresh database converges without a manual step
-(plan 0.7.4).
+``aggregateWindow(every: 5m, fn: mean, timeSrc: "_start", createEmpty: false)``,
+and ``5m_to_1h`` rolls the 5-minute bucket up to the hourly one the same way.
+Both definitions live here once, and ``app.influx.client.ensure_tasks()``
+renders them to create or repair the tasks, so a fresh database converges
+without a manual step (plan 0.7.4).
+
+Two properties of a rendered body keep every stored rollup point honest: it has
+to summarise exactly the window its timestamp names, and it has to carry that
+window's start as its timestamp. Both come from how Flux ranges and windows a
+task body:
+
+* **The range starts on the grid.** ``range(start: -{lookback})`` reads
+  ``[now() - lookback, now())``, and inside a Flux task ``now()`` is the
+  scheduled instant ``T``, which sits on an ``every`` boundary. Holding
+  ``lookback`` equal to ``every`` therefore ranges over the one complete window
+  ending at ``T``: ``[T-5m, T)`` for ``raw_to_5m`` and ``[T-1h, T)`` for
+  ``5m_to_1h``. A wider look-back would begin inside the window before it — a
+  ``-6m`` range starts one minute into ``[T-10m, T-5m)`` — and ``aggregateWindow``
+  would truncate that earlier window to the partial slice and overwrite the
+  complete point the previous run wrote there.
+* **The point is labelled by its window's start.** ``aggregateWindow`` stamps
+  each result with the window's stop unless ``timeSrc`` says otherwise, so
+  ``timeSrc: "_start"`` stores the mean of ``[s, s+5m)`` at ``s``. That is what
+  lets ``5m_to_1h`` read one clean hour: its window ``[H, T)`` covers the twelve
+  5-minute points at ``H, H+5m, ..., H+55m``, every level partitions the
+  timeline with no gap and no overlap, and a chart reading a rollup bucket gets
+  each point stamped with the time its window began.
 
 The module is pure: it performs no I/O, opens no client, reads no environment
 variable and imports neither ``app.settings`` nor ``influxdb_client``. Bucket
@@ -24,11 +46,15 @@ because ``TaskCreateRequest`` of ``influxdb-client==1.50.0`` takes only
 declarations.
 
 The look-back is rendered as one duration literal per definition, held in
-``lookback`` and equal to ``every`` plus ``offset``: Flux supports neither
-duration + duration nor duration - duration, so ``range(start: -task.every -
-1m)`` fails every run with "duration is not Subtractable". The offset keeps
-its purpose — it leaves room for a late report without widening the window
-(plan 0.4.4).
+``lookback`` and equal to ``every``: Flux supports neither duration + duration
+nor duration - duration, so ``range(start: -task.every - 1m)`` fails every run
+with "duration is not Subtractable", and a literal wider than ``every`` would
+start off the grid inside the previous window. The offset keeps its purpose — it
+leaves room for a late report without widening the window (plan 0.4.4): the task
+executes ``offset`` after its scheduled instant ``T`` while ``now()`` stays ``T``,
+so ``raw_to_5m`` runs at ``T+1m`` and still summarises ``[T-5m, T)``, and
+``5m_to_1h`` runs at ``T+5m``, by which time the five-minute point for ``T-5m``
+was written at ``T-4m``.
 
 The unit suite in ``backend/tests/unit`` mirrors these assertions against this
 module:
@@ -39,9 +65,11 @@ module:
    ``5m_to_1h``, with the ``every``, ``offset`` and ``window`` values plan
    0.4.4 fixes;
 3. rendering each entry produces its exact Flux body, whose pipeline holds the
-   single look-back literal of ``lookback`` (``range(start: -6m)`` for
-   ``raw_to_5m``, ``range(start: -65m)`` for ``5m_to_1h``) and never the
-   invalid ``-task.every`` arithmetic Flux cannot evaluate;
+   single look-back literal of ``lookback`` (``range(start: -5m)`` for
+   ``raw_to_5m``, ``range(start: -1h)`` for ``5m_to_1h`` — equal to ``every``,
+   so the range starts on the epoch grid), labels every result with its window's
+   start (``timeSrc: "_start"``), and never the invalid ``-task.every``
+   arithmetic Flux cannot evaluate;
 4. rendering with other bucket names reproduces them verbatim, proving no
    bucket name is baked in;
 5. every rendered body holds exactly one ``to(`` and one ``option task = {``,
@@ -95,9 +123,12 @@ class TaskDefinition:
 
     ``every``, ``offset`` and ``window`` are Flux duration literals, not Python
     durations, because they are rendered into the task body verbatim.
-    ``lookback`` is the one duration literal the pipeline's ``range`` reads: it
-    equals ``every`` plus ``offset``, folded together here because Flux
-    supports neither duration + duration nor duration - duration.
+    ``lookback`` is the one duration literal the pipeline's ``range`` reads and
+    it equals ``every``, so the range covers the last complete window on the
+    epoch grid: ``now()`` inside a task is its scheduled instant ``T``, which
+    sits on the ``every`` boundary, and ``offset`` alone supplies the late-report
+    grace without widening the window. It is one literal because Flux supports
+    neither duration + duration nor duration - duration.
     ``source_key`` and ``target_key`` are the resolution keys of the bucket
     mapping (``"raw"``, ``"5m"``, ``"1h"``), never bucket names: the names come
     from settings through :meth:`render`, so no bucket name exists in this
@@ -134,11 +165,12 @@ class TaskDefinition:
         offset: ...}`` record, and an f-string reads those braces as replacement
         fields, either raising or silently dropping them. The rendered body is
         exactly one ``option task`` record, the ``from`` pipeline reading the
-        source bucket, a look-back of :attr:`lookback` — one duration literal
-        equal to ``every`` plus this task's offset, because Flux supports
-        neither duration + duration nor duration - duration — so a late report
-        still lands in its window, a filter on :data:`MEASUREMENTS`, a ``mean``
-        ``aggregateWindow`` that emits no empty windows, and one ``to`` into
+        source bucket, a range starting :attr:`lookback` before the scheduled
+        instant — one duration literal equal to ``every``, so it covers the last
+        complete window on the epoch grid while the offset leaves room for a
+        late report — a filter on :data:`MEASUREMENTS`, a ``mean``
+        ``aggregateWindow`` that labels every result with its window's start
+        (``timeSrc: "_start"``) and emits no empty windows, and one ``to`` into
         the target bucket. No ``keep``, ``drop`` or ``rename`` is applied: a
         rollup carries the tags and fields of the raw schema so every bucket
         answers the same queries.
@@ -186,7 +218,10 @@ class TaskDefinition:
                 f'from(bucket: "{source}")',
                 f"    |> range(start: -{self.lookback})",
                 f"    |> filter(fn: (r) => {measurement_filter})",
-                f"    |> aggregateWindow(every: {self.window}, fn: mean, createEmpty: false)",
+                (
+                    f"    |> aggregateWindow(every: {self.window}, fn: mean, "
+                    'timeSrc: "_start", createEmpty: false)'
+                ),
                 f'    |> to(bucket: "{target}", org: "{org}")',
             ]
         )
@@ -213,7 +248,7 @@ TASK_DEFINITIONS: tuple[TaskDefinition, ...] = (
         name=RAW_TO_5M,
         every="5m",
         offset="1m",
-        lookback="6m",
+        lookback="5m",
         source_key="raw",
         target_key="5m",
         window="5m",
@@ -222,7 +257,7 @@ TASK_DEFINITIONS: tuple[TaskDefinition, ...] = (
         name=FIVE_MINUTES_TO_1H,
         every="1h",
         offset="5m",
-        lookback="65m",
+        lookback="1h",
         source_key="5m",
         target_key="1h",
         window="1h",

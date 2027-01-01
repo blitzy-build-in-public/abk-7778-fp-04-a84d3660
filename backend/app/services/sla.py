@@ -98,6 +98,11 @@ rows do not move between calls. Each supplied entry is validated against the sha
 ``invalid_host_id`` (422) with the rejected text never echoed, and a well-formed id that
 names no host is ``not_found`` (404) listing the unknown ids in ``details`` — an operator
 asking about a deleted host is told so rather than shown a report over the remaining ones.
+Duplicates collapse before the selection is counted, and a selection naming more than
+:data:`MAX_SELECTED_HOSTS` (500) distinct hosts is ``validation_error`` (422) with
+``details={"max_selected_hosts": 500}`` and none of the ids echoed: an over-wide list is
+refused as the caller's mistake rather than allowed to fail the ``Host.id.in_`` bind as an
+``internal_error`` (500).
 An unexpected ``host_status_events.status`` value is an invariant failure
 (``internal_error``, 500) rather than a guess: the table's CHECK admits only ``up`` and
 ``down``, and inventing availability for a row nobody can read would overstate uptime.
@@ -150,6 +155,7 @@ from app.services.uptime import MAX_WINDOW, status_transitions
 __all__ = [
     "INCIDENT_WINDOW_MAX",
     "MAX_INCIDENTS",
+    "MAX_SELECTED_HOSTS",
     "availability_percent",
     "incidents",
     "mean_seconds",
@@ -166,6 +172,13 @@ logger = logging.getLogger(__name__)
 # well below it, and the bound keeps a pathological window from streaming an unbounded
 # response into the browser.
 MAX_INCIDENTS: Final[int] = 1_000
+
+# The most hosts one report selection may name, counted after duplicates collapse: well
+# past the 200-host sizing the plan targets (plan 0.1.3) and far below the per-statement
+# parameter ceiling the PostgreSQL driver allows, so an over-wide ``host_ids`` list is
+# refused as ``validation_error`` (422) instead of failing the ``Host.id.in_`` bind as an
+# ``internal_error`` (500).
+MAX_SELECTED_HOSTS: Final[int] = 500
 
 # The widest incident timeline window that can be answered completely: 180 days. The
 # timeline's three sources do not share one retention — failed deployments are retained 180
@@ -419,7 +432,12 @@ def _validated_host_ids(host_ids: Sequence[str] | None) -> list[str] | None:
     refused as ``invalid_host_id`` at 422 before it can reach a comparison against that
     column or a Flux string. The rejected text is never echoed: it is caller-supplied and
     its only fate here would be a log line. Duplicates collapse, because a host appears
-    once in a report however many times the client named it.
+    once in a report however many times the client named it, and a selection that still
+    names more than :data:`MAX_SELECTED_HOSTS` distinct hosts once they have collapsed is
+    refused as ``validation_error`` at 422 with ``details={"max_selected_hosts": ...}`` —
+    again echoing none of the ids — because a list that wide would drive the
+    ``Host.id.in_`` bind past the driver's per-statement parameter ceiling and answer a
+    500 rather than tell the caller the selection is too wide.
     """
     if not host_ids:
         return None
@@ -435,6 +453,13 @@ def _validated_host_ids(host_ids: Sequence[str] | None) -> list[str] | None:
             ) from error
         if host_id not in validated:
             validated.append(host_id)
+    if len(validated) > MAX_SELECTED_HOSTS:
+        _fail(
+            ErrorCode.validation_error,
+            f"host_ids may name at most {MAX_SELECTED_HOSTS} distinct hosts",
+            details={"max_selected_hosts": MAX_SELECTED_HOSTS},
+            status_code=_VALIDATION_STATUS,
+        )
     return validated
 
 
@@ -1015,11 +1040,13 @@ async def report(
     The window is half-open and read as UTC; an empty, inverted or wider-than-400-days
     window is ``invalid_range`` at 422 and a ``target`` outside ``(0, 100]`` is
     ``validation_error`` at 422. ``host_ids`` absent or empty selects every host ordered
-    by name then id; a malformed entry is ``invalid_host_id`` at 422 and a well-formed id
-    naming no host is ``not_found`` at 404. The window's end is clamped to ``now`` — the
-    wall clock unless a caller injects one — so a request that ends in the future is
-    answered over the time that has actually elapsed; a window wholly in the future has
-    no width left and is ``invalid_range``.
+    by name then id; a malformed entry is ``invalid_host_id`` at 422, a selection naming
+    more than :data:`MAX_SELECTED_HOSTS` distinct hosts after duplicates collapse is
+    ``validation_error`` at 422 with ``details={"max_selected_hosts": ...}``, and a
+    well-formed id naming no host is ``not_found`` at 404. The window's end is clamped to
+    ``now`` — the wall clock unless a caller injects one — so a request that ends in the
+    future is answered over the time that has actually elapsed; a window wholly in the
+    future has no width left and is ``invalid_range``.
 
     Each per-host row pairs the interval-derived availability with the incidents that
     overlap the window, the two mean response times measured inside it and the optional
@@ -1165,10 +1192,11 @@ async def incidents(
     deployments of the selected hosts whose instant falls inside the half-open window,
     sorted ascending by ``at`` with a deterministic tiebreak. The window, ``host_ids``
     and the host-selection refusals are the report's own — ``invalid_range``,
-    ``invalid_host_id`` and ``not_found`` as :func:`report` documents — so the two
-    endpoints cannot disagree about what a bad request means, with the timeline's own
-    ceiling on top of the report's: a window wider than :data:`INCIDENT_WINDOW_MAX` (180
-    days, the retention of the failed-deployment source) is ``invalid_range`` at 422 with
+    ``invalid_host_id``, the ``validation_error`` of an over-wide selection and
+    ``not_found`` as :func:`report` documents — so the two endpoints cannot disagree
+    about what a bad request means, with the timeline's own ceiling on top of the
+    report's: a window wider than :data:`INCIDENT_WINDOW_MAX` (180 days, the retention
+    of the failed-deployment source) is ``invalid_range`` at 422 with
     ``details={"max_days": 180}`` before any query, because a wider answer would silently
     omit every ``deployment_failed`` row. An empty selection and a window with no event
     both answer ``[]``.

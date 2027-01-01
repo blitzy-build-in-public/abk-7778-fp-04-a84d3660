@@ -45,13 +45,19 @@ client or the tasks.
 
 ## The rollup tasks
 
-| Task | Schedule | Aggregation | Direction |
-|---|---|---|---|
-| `raw_to_5m` | `every: 5m`, `offset: 1m` | `aggregateWindow(every: 5m, fn: mean, createEmpty: false)` | raw to 5m |
-| `5m_to_1h` | `every: 1h`, `offset: 5m` | `aggregateWindow(every: 1h, fn: mean, createEmpty: false)` | 5m to 1h |
+| Task | Schedule | Range | Aggregation | Direction |
+|---|---|---|---|---|
+| `raw_to_5m` | `every: 5m`, `offset: 1m` | `range(start: -5m)` | `aggregateWindow(every: 5m, fn: mean, timeSrc: "_start", createEmpty: false)` | raw to 5m |
+| `5m_to_1h` | `every: 1h`, `offset: 5m` | `range(start: -1h)` | `aggregateWindow(every: 1h, fn: mean, timeSrc: "_start", createEmpty: false)` | 5m to 1h |
 
-The offsets leave room for a late agent report without widening the window. `raw_to_5m` is
-ensured before `5m_to_1h`, which has nothing to read until the five-minute task has written.
+Each range covers the task's own `every` — inside a task `now()` is the scheduled instant,
+which sits on the grid, so the range is the one complete window ending there and never the
+partial slice of the window before it. `timeSrc: "_start"` stamps each stored point with the
+start of the window it summarises, which is what lets `5m_to_1h` read one whole hour of
+five-minute points. The offsets leave room for a late agent report without widening the
+window: the task executes its offset after the scheduled instant while `now()` and the range
+still end there. `raw_to_5m` is ensured before `5m_to_1h`, which has nothing to read until
+the five-minute task has written.
 
 ## What start-up does to a volume that already exists
 

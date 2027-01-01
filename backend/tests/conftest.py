@@ -651,6 +651,7 @@ _LIFESPAN_LOGGER_NAMES: tuple[str, ...] = (
     "uvicorn",
     "uvicorn.error",
     "uvicorn.access",
+    "uvicorn.asgi",
     "sqlalchemy.engine",
     "influxdb_client",
     "httpx",

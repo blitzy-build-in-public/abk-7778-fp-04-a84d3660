@@ -470,6 +470,46 @@ async def test_an_unknown_host_id_is_not_found(
         assert error["details"]["host_id"] == missing
 
 
+@pytest.mark.parametrize(
+    ("method", "suffix", "body", "as_admin"),
+    [
+        pytest.param("GET", "", None, False, id="get-host"),
+        pytest.param("PATCH", "", {"name": "ghost"}, True, id="patch-host"),
+        pytest.param("DELETE", "", None, True, id="delete-host"),
+        pytest.param("POST", "/token", None, True, id="rotate-token"),
+        pytest.param("GET", "/log-sources", None, False, id="list-log-sources"),
+        pytest.param("GET", "/service-checks", None, False, id="list-service-checks"),
+    ],
+)
+async def test_a_malformed_host_id_is_422_invalid_host_id_on_every_host_route(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+    method: str,
+    suffix: str,
+    body: dict[str, Any] | None,
+    as_admin: bool,
+) -> None:
+    """A path id that is not a 26-character uppercase ULID is ``422 invalid_host_id``.
+
+    The same malformed value answers ``422`` whichever host route it reaches, with the one
+    fixed message and no echo of the rejected text — one validation semantic on path and
+    query alike (plan 0.7.2). A well-formed id naming no host stays ``404 not_found``, as
+    ``test_an_unknown_host_id_is_not_found`` above asserts.
+    """
+    malformed = "not-an-ulid"
+    headers = admin_headers if as_admin else viewer_headers
+
+    response = await client.request(
+        method, f"{HOSTS}/{malformed}{suffix}", json=body, headers=headers
+    )
+
+    error = _assert_error_envelope(response, 422, "invalid_host_id")
+    assert error["message"] == "host_id must be a 26-character uppercase ULID"
+    assert error["details"] == {}
+    assert malformed not in response.text
+
+
 # ------------------------------------------------------ edit, delete and token rotation
 
 

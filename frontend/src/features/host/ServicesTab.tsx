@@ -471,11 +471,13 @@ interface LastCheckCellProps {
 }
 
 /**
- * The Last check cell: the absolute local time of the service's latest health
- * event followed by its age, e.g. `14:02:11 · 12 s ago` (plan 0.7.5). A service
- * that has never been probed carries `last_check: null` (plan 0.7.3) and reads
- * the placeholder. A check time ahead of the browser's clock — skew, not
- * silence — is clamped to an age of zero rather than printed negative.
+ * The Last check cell: the absolute local time of the service's latest check
+ * followed by its age, e.g. `14:02:11 · 12 s ago` (plan 0.7.5). The API answers
+ * `last_check` as the instant discovery last evaluated the service — the host's
+ * latest report receipt — and a service that has never been probed carries
+ * `last_check: null` (plan 0.7.3) and reads the placeholder. A check time ahead
+ * of the browser's clock — skew, not silence — is clamped to an age of zero
+ * rather than printed negative.
  */
 function LastCheckCell({ lastCheck, now }: LastCheckCellProps): ReactElement {
   const at = lastCheck === null ? null : parseTimestamp(lastCheck);
@@ -573,10 +575,11 @@ interface ServiceHealthHistoryProps {
   serviceId: number;
   serviceName: string;
   /**
-   * `last_check` of the selected row as the services list reported it. A health
-   * event exists only on a status change (plan 0.4.4), so a changed value is
-   * exactly the news that a transition was recorded — the trigger the history
-   * refetches on.
+   * `last_check` of the selected row as the services list reported it: the
+   * instant discovery last evaluated the service, so it moves on every report
+   * from a reporting host. A changed value is what triggers the history refetch
+   * below; the history is still a transition log, so a refetch that finds no new
+   * transition answers the events already shown.
    */
   lastCheck: string | null;
 }
@@ -590,10 +593,9 @@ interface ServiceHealthHistoryProps {
  * interpolated.
  *
  * The read is on demand (plan 0.4.5): there is no poll of its own. It refreshes
- * when the services list above reports a new `last_check` for this service —
- * the 30 s cadence plan 0.4.5 pairs services and health with, driven by the
- * list's own poll rather than by a second timer — and when a pushed `host:<id>`
- * envelope invalidates the `['services']` prefix the stream hook invalidates.
+ * on the services list's own 30 s poll above — a new `last_check` — rather than
+ * by a second timer, and when a pushed `host:<id>` envelope invalidates the
+ * `['services']` prefix the stream hook invalidates.
  */
 function ServiceHealthHistory({
   serviceId,
@@ -607,7 +609,8 @@ function ServiceHealthHistory({
     [events],
   );
 
-  // Refetch when the list reports a transition this history has not read yet.
+  // Refetch when the list's `last_check` moves on — every poll for a host that
+  // is reporting, so a transition recorded since the last read is picked up.
   // The ref starts at the value it mounted with, so the first effect run does
   // not re-issue the request the query has already started.
   const { refetch } = health;

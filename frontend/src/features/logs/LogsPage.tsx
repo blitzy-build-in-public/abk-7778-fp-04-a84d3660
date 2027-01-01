@@ -36,7 +36,13 @@
  *   sources of the host the search filters name, so a change of host filter ends
  *   the tail and drops its pick: the source it named is not on the new host.
  *   With no host chosen the card says why the tail is unavailable instead of
- *   showing a dead control (AAP 0.7.5).
+ *   showing a dead control (AAP 0.7.5), and a host picked in the form but not
+ *   yet submitted is told apart so the card asks for the Search that loads its
+ *   sources rather than claiming none is chosen.
+ * - **Stopping keeps the buffer on screen.** Stop ends the stream but keeps the
+ *   source and the panel mounted, so the lines that arrived stay readable under
+ *   a stopped summary and Start can resume the same source; the pick or an
+ *   idle state change clears the stopped panel.
  * - **A failed page keeps the page already read.** TanStack Query 5 applies
  *   `placeholderData` only while a request is pending, so a page request that
  *   fails leaves `data` absent for the key it asked for. The page therefore
@@ -58,7 +64,7 @@
  * button is `Button`, and the global `:focus-visible` ring in
  * `styles/tokens.css` stays the focus indicator.
  */
-import { useId, useMemo, useState } from 'react';
+import { useCallback, useId, useMemo, useState } from 'react';
 import type { ChangeEvent, CSSProperties, ReactElement } from 'react';
 
 import { ApiRequestError } from '../../api/client';
@@ -75,8 +81,13 @@ import { Field, Select } from '../../components/ui/Field';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { DEFAULT_RANGE, rangeToWindow } from '../../hooks/useMetricRange';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
-import { DEFAULT_LOG_SEARCH_FILTERS, LOG_PAGE_SIZE, LogSearch } from './LogSearch';
-import type { LogSearchFilters } from './LogSearch';
+import {
+  DEFAULT_LOG_SEARCH_FILTERS,
+  LOG_PAGE_SIZE,
+  LOG_PAGE_SIZES,
+  LogSearch,
+} from './LogSearch';
+import type { LogPageSize, LogSearchFilters } from './LogSearch';
 import { LiveTailPanel } from './LiveTailPanel';
 
 /* ============================================================================
@@ -84,9 +95,10 @@ import { LiveTailPanel } from './LiveTailPanel';
  * ========================================================================== */
 
 /**
- * Rows requested per page: the `GET /logs` default of 100 (clamped to 1-500 by
- * the log service). Taken from `LogSearch`'s own page size rather than restated
- * as a second literal, so the request and the table it fills cannot disagree.
+ * The default rows requested per page: the `GET /logs` default of 100 (bounded
+ * to 1-500 by the route). Taken from `LogSearch`'s own page size rather than
+ * restated as a second literal, so a form left at its default and the request
+ * it produces cannot disagree; a submitted page size replaces it.
  */
 export const LOG_SEARCH_LIMIT = LOG_PAGE_SIZE;
 
@@ -128,12 +140,13 @@ interface RetainedPage {
 /**
  * The wire parameters of one page request, built from the page's query state.
  *
- * `from`, `to` and `limit` are always sent. Every filter the operator has not
- * set is left out entirely — no `host_id` for "All hosts", no `source_id` for
- * "All sources", no `q` for an empty query, no `level` for "All levels" — because
- * the backend treats an absent parameter and an empty one differently for
- * `host_id` in particular (AAP 0.7.3). `cursor` is sent only when there is one,
- * exactly as the API issued it.
+ * `from`, `to` and `limit` are always sent, with `limit` the submitted page
+ * size validated against the sizes the form offers ({@link pageSizeOf}). Every
+ * filter the operator has not set is left out entirely — no `host_id` for "All
+ * hosts", no `source_id` for "All sources", no `q` for an empty query, no
+ * `level` for "All levels" — because the backend treats an absent parameter
+ * and an empty one differently for `host_id` in particular (AAP 0.7.3).
+ * `cursor` is sent only when there is one, exactly as the API issued it.
  *
  * Pure by construction: no clock, no network, no state (AAP 0.14.2).
  */
@@ -141,7 +154,7 @@ export function buildLogSearchParams(state: LogSearchQueryState): LogSearchParam
   const params: LogSearchParams = {
     from: state.window.from,
     to: state.window.to,
-    limit: LOG_SEARCH_LIMIT,
+    limit: pageSizeOf(state.filters.limit),
   };
 
   const hostId = state.filters.hostId.trim();
@@ -198,15 +211,20 @@ const STOP_TAIL_LABEL = 'Stop live tail';
 const TAIL_EMPTY_MESSAGE = 'Select a host and a source to follow its log live.';
 const TAIL_NO_HOST_DETAIL =
   'A log source belongs to one host, so the live tail needs a host chosen in the search filters above.';
+const TAIL_AWAITING_SEARCH_DETAIL =
+  "A log source belongs to one host: choose Search above to load this host's sources.";
 
 const HINT_SOURCE_NEEDS_HOST =
   'Choose a host in the search filters above — a log source belongs to one host.';
+const HINT_AWAITING_SEARCH = "Choose Search above to load this host's log sources.";
 const HINT_SOURCES_LOADING = 'Loading sources…';
 const HINT_SOURCES_FAILED = 'The source list of this host could not be loaded.';
 const HINT_SOURCES_EMPTY = 'This host has no log sources.';
 const HINT_SOURCES_NONE_ENABLED = 'This host has no enabled log sources.';
 
 const REASON_NEEDS_HOST = 'Select a host in the search filters above first.';
+const REASON_AWAITING_SEARCH =
+  "Choose Search above to load this host's log sources, then pick a source.";
 const REASON_NEEDS_SOURCE = 'Choose a source to tail.';
 
 /** Shown when a failed search arrives as something other than an API error. */
@@ -223,6 +241,17 @@ const CLIENT_ERROR_STATUS = 0;
 /* ============================================================================
  * Pure helpers
  * ========================================================================== */
+
+/**
+ * The page size a request actually sends: one of the sizes the form offers,
+ * and the default for anything else. The filter type already keeps a well-typed
+ * filter set inside the offered set; this check is what holds the wire contract
+ * when a filter set arrives from outside the form (restored, hand-built, stale)
+ * so no request asks `GET /logs` for a limit outside the 1-500 it accepts.
+ */
+function pageSizeOf(value: LogPageSize): LogPageSize {
+  return LOG_PAGE_SIZES.includes(value) ? value : LOG_PAGE_SIZE;
+}
 
 /**
  * The positive integer a `log_sources.id` text names, or `null` for anything
@@ -370,9 +399,10 @@ const TAIL_ACTIONS_STYLE: CSSProperties = {
  *
  * Every server value on screen belongs to TanStack Query or to the tail's own
  * socket; this component keeps the query's parameters (submitted filters, frozen
- * window, cursor stack), the last page that search answered with — shown while
- * the current request has no answer of its own and never ahead of `data` — the
- * source picked in the tail's select and the source the tail is following.
+ * window, cursor stack), the host picked in the form's Host select, the last
+ * page that search answered with — shown while the current request has no answer
+ * of its own and never ahead of `data` — the source picked in the tail's select,
+ * the source the tail panel is mounted for and whether its stream is running.
  */
 export function LogsPage(): ReactElement {
   const sourceSelectId = useId();
@@ -388,8 +418,15 @@ export function LogsPage(): ReactElement {
   const [cursorStack, setCursorStack] = useState<(string | null)[]>([null]);
   const [tailPick, setTailPick] = useState('');
   const [tailSource, setTailSource] = useState<TailSource | null>(null);
+  // Whether the panel's stream is live. Stop keeps `tailSource` so the panel
+  // stays mounted with its buffered lines and stopped summary; a host-filter
+  // submit or a pick change clears both.
+  const [tailRunning, setTailRunning] = useState(false);
 
   const { filters, window: searchWindow, cursor } = query;
+  // The host the form's Host select names as the operator edits it, submitted
+  // or not: `LogSearch` reports it through `onDraftHostIdChange`.
+  const [draftHostId, setDraftHostId] = useState(filters.hostId);
 
   // Fleet list for the search form's host select (its own fallback poll lives
   // in the hook); sources of the SUBMITTED host only — `useLogSources` holds the
@@ -436,6 +473,10 @@ export function LogsPage(): ReactElement {
    * after the update is a no-op.
    */
   const [retained, setRetained] = useState<RetainedPage | null>(null);
+  /** Stable handler: `LogSearch` re-reports only when the draft host itself changes. */
+  const handleDraftHostIdChange = useCallback((hostId: string): void => {
+    setDraftHostId(hostId);
+  }, []);
   const retainedForSearch =
     retained !== null && sameSearch(retained.search, params) ? retained.response : null;
   if (data !== undefined && !isPlaceholderData && retainedForSearch !== data) {
@@ -451,10 +492,12 @@ export function LogsPage(): ReactElement {
       cursor: null,
     };
     // A source belongs to exactly one host, so a change of host filter ends the
-    // tail and drops its pick: the source it named is not on the new host.
+    // tail and drops its pick: the source it named is not on the new host. The
+    // stopped panel goes with it, since its buffered lines belong to that host.
     if (nextFilters.hostId !== filters.hostId) {
       setTailPick('');
       setTailSource(null);
+      setTailRunning(false);
     }
     setQuery(nextQuery);
     setCursorStack([null]);
@@ -509,6 +552,9 @@ export function LogsPage(): ReactElement {
 
   const sourcesFailed = sourcesQuery.error !== null;
   const tailHostId = filters.hostId;
+  // A host picked in the Host select but not yet submitted: its sources are not
+  // loaded, so the card asks for the Search instead of saying none is chosen.
+  const draftHostPending = tailHostId === '' && draftHostId !== '';
   const tailSelectDisabled = tailHostId === '' || enabledSources.length === 0;
 
   const handleTailPickChange = (event: ChangeEvent<HTMLSelectElement>): void => {
@@ -517,15 +563,27 @@ export function LogsPage(): ReactElement {
     if (tailSource === null) {
       return;
     }
+    if (!tailRunning) {
+      // The stopped panel belongs to the source it followed: a new pick clears
+      // it so the buffered lines never appear under another source's label.
+      setTailSource(null);
+      return;
+    }
     // While a stream is running the picker names what it follows: a change of
     // source remounts the panel on the new source, so it never shows the
-    // previous source's buffer under a new label.
+    // previous source's buffer under a new label. Clearing the pick leaves
+    // nothing to follow, so the stream stops with it.
     const nextSource = enabledSources.find((source) => sourceOptionValue(source) === nextPick);
-    setTailSource(
-      nextSource === undefined
-        ? null
-        : { hostId: tailHostId, sourceId: sourceOptionValue(nextSource), name: nextSource.name },
-    );
+    if (nextSource === undefined) {
+      setTailSource(null);
+      setTailRunning(false);
+      return;
+    }
+    setTailSource({
+      hostId: tailHostId,
+      sourceId: sourceOptionValue(nextSource),
+      name: nextSource.name,
+    });
   };
 
   const handleStartTail = (): void => {
@@ -538,16 +596,21 @@ export function LogsPage(): ReactElement {
       sourceId: sourceOptionValue(picked),
       name: picked.name,
     });
+    setTailRunning(true);
   };
 
-  /** Stops the stream; the picked source stays chosen so Start can resume it. */
+  /**
+   * Stops the stream but keeps the panel mounted for its source: the lines it
+   * already received stay readable with a stopped summary, and the picked
+   * source stays chosen so Start can resume or restart it.
+   */
   const handleStopTail = (): void => {
-    setTailSource(null);
+    setTailRunning(false);
   };
 
   let sourceHint: string | undefined;
   if (tailHostId === '') {
-    sourceHint = HINT_SOURCE_NEEDS_HOST;
+    sourceHint = draftHostPending ? HINT_AWAITING_SEARCH : HINT_SOURCE_NEEDS_HOST;
   } else if (sourcesFailed) {
     sourceHint = HINT_SOURCES_FAILED;
   } else if (sourcesQuery.isLoading) {
@@ -564,11 +627,12 @@ export function LogsPage(): ReactElement {
   // A running tail needs no reason of its own: the Stop control beside the
   // card's title and the panel's own status line carry that state, and claiming
   // here that a tail is running would speak for a stream the panel may have
-  // refused.
+  // refused. Once stopped, the reason applies again: the panel is only a
+  // summary of the lines it kept, and Start is the way back to a live stream.
   let startDisabledReason: string | undefined;
-  if (tailSource === null) {
+  if (!tailRunning) {
     if (tailHostId === '') {
-      startDisabledReason = REASON_NEEDS_HOST;
+      startDisabledReason = draftHostPending ? REASON_AWAITING_SEARCH : REASON_NEEDS_HOST;
     } else if (sourcesFailed) {
       startDisabledReason = HINT_SOURCES_FAILED;
     } else if (sourcesQuery.isLoading) {
@@ -580,12 +644,11 @@ export function LogsPage(): ReactElement {
     }
   }
 
-  const tailActions =
-    tailSource === null ? undefined : (
-      <Button variant="secondary" size="sm" onClick={handleStopTail}>
-        {STOP_TAIL_LABEL}
-      </Button>
-    );
+  const tailActions = !tailRunning ? undefined : (
+    <Button variant="secondary" size="sm" onClick={handleStopTail}>
+      {STOP_TAIL_LABEL}
+    </Button>
+  );
 
   return (
     <section aria-label={PAGE_LABEL} style={ROOT_STYLE}>
@@ -609,6 +672,7 @@ export function LogsPage(): ReactElement {
         canGoBack={canGoBack}
         onNextPage={handleNextPage}
         onPreviousPage={handlePreviousPage}
+        onDraftHostIdChange={handleDraftHostIdChange}
       />
 
       <Card title={TAIL_TITLE} actions={tailActions}>
@@ -636,7 +700,7 @@ export function LogsPage(): ReactElement {
             <Button
               variant="secondary"
               onClick={handleStartTail}
-              disabled={tailSource !== null}
+              disabled={tailRunning}
               disabledReason={startDisabledReason}
             >
               {START_TAIL_LABEL}
@@ -646,7 +710,9 @@ export function LogsPage(): ReactElement {
           {tailSource === null ? (
             <StateMessage kind="empty" message={TAIL_EMPTY_MESSAGE}>
               {tailHostId === '' ? (
-                <p style={MUTED_PROSE_STYLE}>{TAIL_NO_HOST_DETAIL}</p>
+                <p style={MUTED_PROSE_STYLE}>
+                  {draftHostPending ? TAIL_AWAITING_SEARCH_DETAIL : TAIL_NO_HOST_DETAIL}
+                </p>
               ) : null}
             </StateMessage>
           ) : null}
@@ -658,7 +724,9 @@ export function LogsPage(): ReactElement {
         `LogViewer`, which is a panel of its own (AAP 0.6.2), and a card inside a
         card would give the stream a second frame. The key makes a source change
         a remount, so a new source never inherits the previous one's buffer,
-        pause state or stop reason.
+        pause state or stop reason. `running` flips the same panel between the
+        live stream and the stopped summary of its buffer, so Stop never
+        unmounts the lines the operator was reading.
       */}
       {tailSource === null ? null : (
         <LiveTailPanel
@@ -666,6 +734,7 @@ export function LogsPage(): ReactElement {
           hostId={tailSource.hostId}
           sourceId={tailSource.sourceId}
           sourceName={tailSource.name}
+          running={tailRunning}
         />
       )}
     </section>

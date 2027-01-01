@@ -23,9 +23,13 @@ Failure visibility is the other half (plan 0.7.5): a rebuild whose read of the `
 table fails keeps the previous snapshot and answers ``stale: true`` with the nodes it already
 had rather than an empty map, a host that stopped reporting keeps its last known ports with
 its ``down`` or ``degraded`` status and its own staleness marker, and the endpoint never
-answers ``500`` for a graph that was never built or could not be rebuilt. The plan's 0.10.2
-row 8 negatives close the module: removing the connection removes the edge on the next
-refresh, and an unresolved remote becomes an external leaf carrying no host detail.
+answers ``500`` for a graph that was never built or could not be rebuilt. A backend restart
+empties the memory-only cache while the ``hosts`` rows still read ``up``, so until each
+reporting host reports again the snapshot answers ``stale: true`` with that host's node
+marked stale and empty, and the tick that built it is not recorded as a failed job. The
+plan's 0.10.2 row 8 negatives close the module: removing the connection removes the edge on
+the next refresh, and an unresolved remote becomes an external leaf carrying no host
+detail.
 
 The agent control channel is not part of this path — the graph is derived from reported
 inventories and the ``hosts`` rows — and ``fake_registry`` stands in at that boundary as it
@@ -52,6 +56,7 @@ from app.db import session as db_session_module
 from app.db.models import Host, HostStatus
 from app.schemas.agent import AgentReport
 from app.services import topology
+from app.workers import scheduler as scheduler_module
 from app.workers import topology_worker
 from tests.conftest import FakeAgentRegistry, agent_headers
 
@@ -857,6 +862,83 @@ async def test_a_host_that_stopped_reporting_keeps_its_ports_and_shows_its_statu
     assert node["status"] == status == stored_status
     assert node["stale"] is True
     assert node["ports"] == [NGINX_PORT]
+
+
+async def test_a_restart_marks_the_snapshot_and_the_hosts_stale_until_they_report(
+    client: httpx.AsyncClient,
+    make_host: Callable[..., Any],
+    apply_report: Callable[..., Awaitable[dict[str, Any]]],
+    viewer_headers: dict[str, str],
+    run_job_once: Callable[..., Any],
+) -> None:
+    """A restart empties the memory-only cache: hosts up with no ports read stale.
+
+    ``topology.reset_topology()`` is what a backend restart does to the inventories the
+    process holds (plan 0.4.4 keeps no topology table), while the ``hosts`` row still
+    reads ``up`` with a recent ``last_report_at``. Until the host reports again and the
+    next tick rebuilds, the graph answers ``stale: true`` and marks the node stale, so
+    its empty port list means "not yet received" rather than "no open ports". The tick
+    over that snapshot is a successful refresh — the ``topology`` job records no error —
+    and once the host reports, both markers clear and its ports come back.
+    """
+    host, token = await make_host(name=HOST_A_NAME)
+    await apply_report(
+        client,
+        host,
+        agent_headers(host, token),
+        sequence=1,
+        hostname=HOST_A_NAME,
+        interfaces=[_interface("eth0", [f"{ADDRESS_A}/24"])],
+        listening_ports=[_listener(NGINX_PORT, address=ADDRESS_A)],
+    )
+    await run_job_once("topology")
+    healthy = await _topology(client, viewer_headers)
+    _assert_graph_shape(healthy)
+    assert healthy["stale"] is False
+    assert _nodes_by_id(healthy)[host.id]["ports"] == [NGINX_PORT]
+
+    # The restart: the inventories, the snapshot and the worker's recorded outcome go.
+    topology.reset_topology()
+    topology_worker.reset_topology_worker()
+
+    warming = await _topology(client, viewer_headers)
+    _assert_graph_shape(warming)
+    assert warming["stale"] is True
+    assert warming["links"] == []
+    node = _nodes_by_id(warming)[host.id]
+    assert (node["status"], node["ports"], node["stale"]) == (HostStatus.up.value, [], True)
+
+    await run_job_once("topology")
+    jobs = {entry.job: entry for entry in scheduler_module.status()}
+    assert jobs[scheduler_module.JOB_TOPOLOGY].last_error is None
+    assert jobs[scheduler_module.JOB_TOPOLOGY].last_run_at is not None
+    still_warming = await _topology(client, viewer_headers)
+    _assert_graph_shape(still_warming)
+    assert still_warming["stale"] is True
+    assert still_warming["nodes"] == warming["nodes"]
+
+    await apply_report(
+        client,
+        host,
+        agent_headers(host, token),
+        sequence=2,
+        hostname=HOST_A_NAME,
+        interfaces=[_interface("eth0", [f"{ADDRESS_A}/24"])],
+        listening_ports=[_listener(NGINX_PORT, address=ADDRESS_A)],
+    )
+    await run_job_once("topology")
+    recovered = await _topology(client, viewer_headers)
+
+    _assert_graph_shape(recovered)
+    assert recovered["stale"] is False
+    node = _nodes_by_id(recovered)[host.id]
+    assert (node["status"], node["ports"], node["stale"]) == (
+        HostStatus.up.value,
+        [NGINX_PORT],
+        False,
+    )
+    recovered_jobs = {entry.job: entry for entry in scheduler_module.status()}
+    assert recovered_jobs[scheduler_module.JOB_TOPOLOGY].last_error is None
 
 
 # ------------------------------------------------------------------- access and cold start

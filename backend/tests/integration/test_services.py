@@ -21,8 +21,9 @@ route here creates or edits a service, and no test expects one.
 materialised by ``alembic upgrade head`` (revision ``0001_initial``) — not something SQLAlchemy
 can emulate for SQLite. That clause is the whole reason a host without systemd keeps one row
 per service instead of inserting a fresh row every report: PostgreSQL treats two null units as
-equal, and ``app.services.discovery`` therefore looks the row up with ``IS NOT DISTINCT
-FROM``. **This module cannot run on SQLite**: it reads ``SELECT count(*) FROM services`` to
+equal, and ``app.services.discovery`` therefore lets the database own that identity with
+one ``INSERT ... ON CONFLICT ON CONSTRAINT uq_services_host_signature_unit DO UPDATE``
+upsert. **This module cannot run on SQLite**: it reads ``SELECT count(*) FROM services`` to
 prove the row count stays at one per service across repeated reports, and on a database
 without that clause the count would grow with the report count.
 
@@ -349,7 +350,8 @@ async def test_three_identical_reports_keep_one_row_per_service(
 
     Three reports of one inventory on a host whose services carry ``unit IS NULL`` must leave
     exactly one row per service: PostgreSQL 17 treats two null units as equal, and discovery
-    compares the column with ``IS NOT DISTINCT FROM``, so each report finds the row the first
+    upserts through that constraint (``INSERT ... ON CONFLICT ON CONSTRAINT
+    uq_services_host_signature_unit DO UPDATE``), so each report updates the row the first
     one inserted. A database without that clause — SQLite among them — would insert a second
     and a third row here, which is why this count is read straight from the table.
     ``first_seen_at`` is the row's birth certificate and is never rewritten; ``last_seen_at``

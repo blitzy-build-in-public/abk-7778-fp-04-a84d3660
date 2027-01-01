@@ -13,8 +13,10 @@ What the suite pins:
   than the 180-day ceiling of its failed-deployment source is refused the same way with
   ``details={"max_days": 180}``; a target of 0, a negative, an over-100, a NaN or an
   infinite value is ``validation_error`` 422; a malformed host id is ``invalid_host_id`` 422
-  without echoing the rejected text; a well-formed id that names no host is ``not_found``
-  404 listing the unknown ids sorted.
+  without echoing the rejected text; a selection naming more than ``MAX_SELECTED_HOSTS``
+  (500) distinct hosts after duplicates collapse is ``validation_error`` 422 with
+  ``details={"max_selected_hosts": 500}``; a well-formed id that names no host is
+  ``not_found`` 404 listing the unknown ids sorted.
 * **Per-host arithmetic.** An ``up`` interval is clipped to the window and to the host's
   ``registered_at``, an interval still open counts to the window end, an interval wholly
   outside the window contributes nothing, downtime is the window minus availability and a
@@ -96,6 +98,12 @@ HOST_A = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 HOST_B = "01BX5ZZKBKACTAV9WEVGEMMVRZ"
 UNKNOWN_A = "01BX5ZZKBKACTAV9WEVGEMMVRY"
 UNKNOWN_B = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+
+
+def _unknown_ulid(index: int) -> str:
+    """Return the ``index``-th well-formed ULID that names no host this suite seeds."""
+    return f"{UNKNOWN_A[:-4]}{index:04d}"
+
 
 # One hour wide, so a full availability row reads 3600 seconds.
 START = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
@@ -523,6 +531,59 @@ async def test_one_unknown_host_id_is_not_found_in_the_singular(store: _FakeStor
     assert error.code is ErrorCode.not_found
     assert error.message == "no host has that id"
     assert error.details == {"host_ids": [UNKNOWN_A]}
+
+
+@pytest.mark.parametrize(
+    ("selection", "expected_code"),
+    [
+        pytest.param(
+            [_unknown_ulid(index) for index in range(sla.MAX_SELECTED_HOSTS + 1)],
+            ErrorCode.validation_error,
+            id="one-over-the-ceiling",
+        ),
+        pytest.param(
+            [UNKNOWN_A] * (sla.MAX_SELECTED_HOSTS + 1),
+            ErrorCode.not_found,
+            id="duplicates-collapse-before-the-cap",
+        ),
+        pytest.param(
+            [_unknown_ulid(index) for index in range(sla.MAX_SELECTED_HOSTS)],
+            ErrorCode.not_found,
+            id="exactly-at-the-ceiling",
+        ),
+    ],
+)
+async def test_host_selection_is_capped_after_duplicates_collapse(
+    store: _FakeStore, selection: list[str], expected_code: ErrorCode
+) -> None:
+    """A selection is capped at ``MAX_SELECTED_HOSTS`` distinct hosts, counted after dedupe.
+
+    One id past the ceiling is refused ``validation_error`` 422 with
+    ``details={"max_selected_hosts": 500}`` before any statement is issued, and none of the
+    rejected ids is echoed — an over-wide list is the caller's mistake, never a 500 from the
+    ``Host.id.in_`` bind. The cap counts the selection after duplicates collapse, so more
+    than ``MAX_SELECTED_HOSTS`` copies of one id pass it, and exactly ``MAX_SELECTED_HOSTS``
+    distinct ids pass it too: both reach the host lookup, where these unknown ids are
+    ``not_found`` 404 rather than ``validation_error``.
+    """
+    session = _FakeSession(_Data(hosts=[(HOST_A, "web-1", ENROLLED)]))
+
+    with pytest.raises(AppError) as raised:
+        await sla.report(session, start=START, stop=STOP, host_ids=selection)
+
+    error = _error(raised)
+    assert error.code is expected_code
+    if expected_code is ErrorCode.validation_error:
+        assert error.status_code == 422
+        assert error.message == (
+            f"host_ids may name at most {sla.MAX_SELECTED_HOSTS} distinct hosts"
+        )
+        assert error.details == {"max_selected_hosts": sla.MAX_SELECTED_HOSTS}
+        assert not any(entry in error.message for entry in selection)
+        assert session.statements == []
+    else:
+        assert error.status_code == 404
+        assert session.statements != []
 
 
 # ------------------------------------------------------------------------ per-host maths

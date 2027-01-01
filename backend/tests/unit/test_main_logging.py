@@ -55,6 +55,7 @@ _TOUCHED_LOGGER_NAMES = (
     "uvicorn",
     "uvicorn.error",
     "uvicorn.access",
+    "uvicorn.asgi",
     "sqlalchemy.engine",
     "influxdb_client",
     "httpx",

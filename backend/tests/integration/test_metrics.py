@@ -24,8 +24,9 @@ What this module pins, and which plan item each pin serves:
   reads the raw bucket and reports ``raw``; at most 30 days reports ``5m``; anything wider
   reports ``1h``. Each boundary is exercised from both sides, and each case asserts the
   bucket *named by the recorded Flux* as well as the echoed ``resolution``, because an echo
-  that disagreed with the bucket would be a lie told in a response body. ``aggregateWindow``
-  is present for the rollup buckets and absent for the raw one.
+  that disagreed with the bucket would be a lie told in a response body. No resolution
+  carries ``aggregateWindow``: each bucket already holds one point per interval or window,
+  so the stored points are returned as stored and only the bucket differs between them.
 * **No client-supplied step or bucket (plan 0.7.3).** The route declares ``family``, ``from``
   and ``to`` and nothing else, so ``step``, ``bucket``, ``resolution``, ``interval`` and
   ``window`` in the query string change neither the body nor the query: no caller can pull
@@ -39,8 +40,10 @@ What this module pins, and which plan item each pin serves:
   host reported nothing in this window", which is a different claim, and the one test that
   asserts it is the one where the store answered.
 * **Who may read it (plan 0.7.3).** Every authenticated role reads a chart; a request with
-  no bearer token is ``401 unauthorized``, and a host id that names no host — well-formed or
-  not — is ``404 not_found`` with no store query issued.
+  no bearer token is ``401 unauthorized``; a well-formed host id that names no host is
+  ``404 not_found``; and a malformed host id is ``422 invalid_host_id`` with a fixed message
+  that never echoes the rejected text — one validation semantic on path and query alike
+  (plan 0.7.2). Neither refusal issues a store query.
 
 **Determinism (plan 0.14.2).** Every window is anchored at the injected ``clock``: the
 ``now`` fixture below reads the fixed instant that fixture holds (2026-05-04T10:15:30Z), so
@@ -122,11 +125,6 @@ _BUCKET_PATTERN = re.compile(r'from\(bucket: "(?P<bucket>[^"]+)"\)')
 # The window a rendered query ranges over. Flux time literals are unquoted in ``range``, so
 # the two bounds are everything between the parentheses that follows ``range(``.
 _RANGE_PATTERN = re.compile(r"range\(start: (?P<start>[^,]+), stop: (?P<stop>[^)]+)\)")
-
-# The aggregate the rollup buckets carry and the raw bucket does not (plan 0.4.4).
-_AGGREGATE_PATTERN = re.compile(
-    r"aggregateWindow\(every: (?P<every>[^,]+), fn: mean, createEmpty: false\)"
-)
 
 
 @pytest.fixture
@@ -556,12 +554,14 @@ async def test_a_malformed_host_id_is_refused_before_any_query_is_built(
     fake_influx: FakeInflux,
     now: datetime,
 ) -> None:
-    """An id shaped like a Flux filter breakout never reaches a query string.
+    """An id shaped like a Flux filter breakout is ``422 invalid_host_id`` and builds no query.
 
     Flux has no bind parameters, so a rendered query interpolates its host id. The id is
-    validated against the ULID pattern first, and this is the assertion that the refusal
-    happens *before* the builder runs: the recorded query list stays empty, so no fragment of
-    the caller's text can be found in a store query. A real host exists in the schema, so the
+    gated by :func:`app.schemas.common.validated_host_id` before the row lookup, and this is
+    the assertion that the refusal happens *before* the builder runs: the recorded query list
+    stays empty, so no fragment of the caller's text can be found in a store query. The
+    malformed id answers the same ``422 invalid_host_id`` a malformed ``host_ids`` selection
+    gives, with the fixed message and no echo. A real host exists in the schema, so the
     refusal can only have come from the shape of the id.
     """
     await make_host(name="web-1")
@@ -572,7 +572,13 @@ async def test_a_malformed_host_id_is_refused_before_any_query_is_built(
         headers=viewer_headers,
     )
 
-    _assert_error_envelope(response, 404, "not_found")
+    error = _assert_error_envelope(response, 422, "invalid_host_id")
+    assert error == {
+        "code": "invalid_host_id",
+        "message": "host_id must be a 26-character uppercase ULID",
+        "details": {},
+    }
+    assert INJECTION_HOST_ID not in response.text
     assert fake_influx.queries == []
 
 
@@ -654,19 +660,17 @@ async def test_an_unauthenticated_read_is_401_and_queries_nothing(
 
 
 @pytest.mark.parametrize(
-    ("width", "resolution", "aggregate_every"),
+    ("width", "resolution"),
     [
-        pytest.param(RAW_MAX_WINDOW, "raw", None, id="exactly-six-hours-reads-raw"),
+        pytest.param(RAW_MAX_WINDOW, "raw", id="exactly-six-hours-reads-raw"),
         pytest.param(
             RAW_MAX_WINDOW + timedelta(seconds=1),
             "5m",
-            "5m",
             id="six-hours-and-a-second-reads-5m",
         ),
-        pytest.param(FIVE_MINUTES_MAX_WINDOW, "5m", "5m", id="exactly-thirty-days-reads-5m"),
+        pytest.param(FIVE_MINUTES_MAX_WINDOW, "5m", id="exactly-thirty-days-reads-5m"),
         pytest.param(
             FIVE_MINUTES_MAX_WINDOW + timedelta(seconds=1),
-            "1h",
             "1h",
             id="thirty-days-and-a-second-reads-1h",
         ),
@@ -680,7 +684,6 @@ async def test_window_width_chooses_the_bucket_the_server_echoes(
     now: datetime,
     width: timedelta,
     resolution: str,
-    aggregate_every: str | None,
 ) -> None:
     """The window's width picks the bucket, and the echo and the query agree on it."""
     host, _token = await make_host(name="web-1")
@@ -702,13 +705,9 @@ async def test_window_width_chooses_the_bucket_the_server_echoes(
     for other in set(BUCKET_BY_RESOLUTION.values()) - {bucket}:
         assert other not in flux, f"a read names {bucket} alone: {flux!r}"
 
-    aggregate = _AGGREGATE_PATTERN.search(flux)
-    if aggregate_every is None:
-        assert aggregate is None, f"a raw read already holds one point per report: {flux!r}"
-        assert "aggregateWindow" not in flux
-    else:
-        assert aggregate is not None, f"a rollup read aggregates its window: {flux!r}"
-        assert aggregate.group("every") == aggregate_every
+    # No resolution re-aggregates: the raw bucket holds one point per report and each rollup
+    # bucket one already-aggregated point per window, so re-windowing would relabel them.
+    assert "aggregateWindow" not in flux, f"no chart read aggregates its bucket: {flux!r}"
 
     # The window the query ranges over is the window the caller named, whole seconds because
     # every boundary above is whole seconds exactly.
@@ -951,7 +950,7 @@ async def test_a_stop_in_the_future_is_clamped_to_the_servers_own_now(
     assert _bucket_of(flux) == RAW_BUCKET
     for absent in (FIVE_MINUTE_BUCKET, HOURLY_BUCKET):
         assert absent not in flux, f"a clamped window reads one bucket: {flux!r}"
-    assert _AGGREGATE_PATTERN.search(flux) is None, f"a raw read is never windowed: {flux!r}"
+    assert "aggregateWindow" not in flux, f"a raw read is never windowed: {flux!r}"
 
 
 async def test_a_store_outage_answers_503_and_never_an_empty_series(

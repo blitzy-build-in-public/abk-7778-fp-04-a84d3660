@@ -9,8 +9,14 @@
  * hook and no module-level queue (plan 0.9.2), because a shared queue is state
  * across screens that no test can keep order-independent.
  *
- * Three properties shape the code:
+ * Four properties shape the code:
  *
+ * - The surface is portalled into `document.body`, the same pattern `Modal`
+ *   uses, so a fixed layer is never a descendant of a table cell or a form: it
+ *   cannot unmount with the row that triggered it, and it paints above the rest
+ *   of the page at the toast layer rather than inside a row's stacking context.
+ *   React removes the portalled node from `document.body` when the component
+ *   unmounts or its screen clears it.
  * - `role="status"` with `aria-live="polite"` on the message container, so the
  *   outcome is announced without taking focus. `role="alert"` belongs to
  *   `StateMessage`: a toast reports something that happened rather than
@@ -30,6 +36,7 @@
  */
 import { useEffect, useRef } from 'react';
 import type { CSSProperties, ReactElement, ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 
 import { colors, fonts, fontSizes, lineHeight, radii, shadows, space, zIndex } from '../../theme';
 import { Button } from './Button';
@@ -140,7 +147,8 @@ function accentStyle(tone: ToastTone): CSSProperties {
 /**
  * A transient toast: an accent block, a message in a polite live region, an
  * optional action button and the dismiss button, anchored to the bottom-end
- * corner of the viewport.
+ * corner of the viewport. The surface is portalled into `document.body`, so it
+ * sits at the toast layer whatever DOM position its caller renders it from.
  */
 export function Toast({
   tone,
@@ -222,7 +230,7 @@ export function Toast({
    * under the 3:1 UI-component guidance; the pairs are the design layer's own
    * (plan 0.6.3) and are rendered as specified for designer review.
    */
-  return (
+  return createPortal(
     <div style={styles.surface}>
       <span aria-hidden="true" style={accentStyle(tone)} />
       <div role="status" aria-live="polite" style={styles.message}>
@@ -236,7 +244,8 @@ export function Toast({
       <Button variant="ghost" size="sm" onClick={dismiss}>
         Dismiss
       </Button>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

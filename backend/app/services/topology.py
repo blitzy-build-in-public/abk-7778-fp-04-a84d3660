@@ -58,6 +58,16 @@ persistence, no InfluxDB read, no DNS lookup, no socket, no audit row — this i
 derived, read-only view of what the agents last said about themselves
 (plan 0.4.3, 0.4.4).
 
+A restart empties this process's inventory cache — it is memory-only (plan 0.4.4 keeps
+no topology table) — while the ``hosts`` rows still report the fleet as ``up``. Until
+each reporting host's next report lands, the graph holds its node with no ports, so
+the snapshot is marked stale while it is missing the inventory of any host that is
+``up`` or ``degraded`` and has reported, and that host's node is marked stale too: an
+empty port list in that window means "not yet received", not "no open ports". A host
+that is ``pending`` has never reported and one that is ``down``, ``auth_failed`` or
+``disabled`` is not reporting, so neither has an inventory this process is waiting
+for.
+
 Process-local by design
 -----------------------
 The cache is module state — one bounded projection per host, memory-only — so a
@@ -123,6 +133,13 @@ STALE_AFTER_REFRESHES = 3
 # down at the default 30 s cadence (plan 0.4.6), so the graph and the fleet list
 # agree about when a host stopped reporting.
 STALE_AFTER_INTERVALS = 3
+
+# The host statuses that mean an agent is reporting to us, so this process should be
+# holding the host's inventory: ``degraded`` is a host the liveness sweep still hears
+# from (plan 0.4.6). A ``pending`` host has never reported and a ``down``,
+# ``auth_failed`` or ``disabled`` one is not reporting, so neither's inventory is
+# awaited.
+_REPORTING_STATUSES = frozenset({HostStatus.up.value, HostStatus.degraded.value})
 
 _DEFAULT_REPORT_INTERVAL_SECONDS = 30
 _EXTERNAL_PREFIX = "external:"
@@ -225,6 +242,14 @@ _meta: dict[str, _HostMeta] = {}
 _snapshot: TopologyResponse | None = None
 _generated_at: datetime | None = None
 _stale: bool = False
+# Whether the snapshot being served is missing the inventory of a host that is
+# reporting, so the empty port list on that node means "not yet received" rather than
+# "no open ports". Distinct from ``_stale``, which is the failed-rebuild flag: a
+# snapshot that is merely not yet populated was built by a successful refresh (a
+# restart empties the memory-only cache, plan 0.4.4), so ``stats()["stale"]`` stays 0
+# and the ``topology`` job records no failure for the warming window. Set only when a
+# rebuilt snapshot is installed and zeroed by :func:`reset_topology`.
+_incomplete: bool = False
 # How many times :func:`forget_host` has dropped something, so a :func:`refresh`
 # whose build was under way can tell that a host was deleted while it waited for
 # the worker thread. Counted rather than flagged because the build is awaited: any
@@ -382,6 +407,15 @@ async def refresh(session: AsyncSession, *, now: datetime | None = None) -> None
     then serves the old graph flagged stale, which is the truthful answer while
     the database is unreachable (plan 0.7.4, plan 0.7.5).
 
+    A rebuild that succeeds can still be incomplete. The inventory cache is memory-only
+    (plan 0.4.4 keeps no topology table), so right after a restart the ``hosts`` rows
+    report a fleet ``up`` before its agents have reported to this process. Each attempt
+    checks whether any reporting host — one that is up or degraded, so its inventory
+    belongs in this cache — has no cached inventory, and installing the snapshot that
+    attempt built records that fact beside it: :func:`snapshot` then marks the response
+    and that host's node stale. The rebuild itself succeeded, so ``_stale`` is not set
+    and :func:`stats` does not report a failed refresh.
+
     A host deleted while the graph was being built is not drawn back onto the map.
     The delete path calls :func:`forget_host`, which prunes the snapshot being
     served and bumps the counter read before every attempt; a build that overlapped
@@ -398,11 +432,12 @@ async def refresh(session: AsyncSession, *, now: datetime | None = None) -> None
     and nothing is logged, so the worker reading :func:`stats` sees a successful
     tick.
     """
-    global _snapshot, _generated_at, _stale
+    global _snapshot, _generated_at, _stale, _incomplete
     moment = _now(now)
     try:
         async with _refresh_lock():
             built: TopologyResponse | None = None
+            incomplete = False
             for _ in range(_FORGET_ATTEMPTS):
                 # Read before the rows are awaited: a delete that lands during the
                 # read leaves its host in the rows it returns, while forget_host has
@@ -416,6 +451,14 @@ async def refresh(session: AsyncSession, *, now: datetime | None = None) -> None
                 inventories = {
                     host_id: _inventories[host_id] for host_id in hosts if host_id in _inventories
                 }
+                # A host that is reporting but has no cached inventory is awaiting its
+                # first report in this process — the window right after a restart,
+                # since the cache is memory-only (plan 0.4.4). Its empty port list
+                # means "not yet received", so the snapshot carrying it is served stale.
+                incomplete = any(
+                    host_id not in inventories and _inventory_expected(meta)
+                    for host_id, meta in hosts.items()
+                )
                 built = await run_in_threadpool(_build_snapshot, hosts, inventories, now=moment)
                 if _forgotten_hosts == forgotten_before:
                     break
@@ -427,14 +470,16 @@ async def refresh(session: AsyncSession, *, now: datetime | None = None) -> None
                 # and _stale stays as the last install left it.
                 built = None
             if built is None:
-                # A delete raced every attempt: leave _snapshot, _generated_at and
-                # _stale exactly as they are, with the graph forget_host pruned being
-                # served, and let the next cadence — or the next snapshot() call on a
-                # cold cache — build from the post-delete state.
+                # A delete raced every attempt: leave _snapshot, _generated_at,
+                # _stale and _incomplete exactly as they are, with the graph
+                # forget_host pruned being served, and let the next cadence — or the
+                # next snapshot() call on a cold cache — build from the post-delete
+                # state.
                 return
             _snapshot = built
             _generated_at = built.generated_at
             _stale = False
+            _incomplete = incomplete
     except Exception as error:  # a failed refresh degrades to the previous snapshot
         # Only the exception class is logged: a driver message can carry the
         # connection string, and the database password with it.
@@ -456,13 +501,16 @@ async def snapshot(
     gets the empty graph with ``stale`` false: an empty fleet is an answer, not a
     failure.
 
-    ``stale`` is true when the last rebuild failed, and also when the snapshot is
-    older than three refresh cadences — a worker that stopped must not leave a
-    graph that presents itself as current. ``include_external`` false drops the
-    external leaves and every edge that touches one, which is what
-    ``GET /api/v1/topology?include_external=false`` asks for. PostgreSQL is the
-    only source behind this graph, and :func:`refresh` already degrades to the
-    previous snapshot, so this never raises ``storage_unavailable``.
+    ``stale`` is true when the last rebuild failed, when the snapshot is missing the
+    inventory of a host that is reporting, and also when the snapshot is older than
+    three refresh cadences — a worker that stopped must not leave a graph that
+    presents itself as current. The middle case is the window right after a restart:
+    the inventory cache is memory-only (plan 0.4.4), so until each reporting host's
+    next report lands the nodes' empty port lists are "not yet received", not "no open
+    ports". ``include_external`` false drops the external leaves and every edge that
+    touches one, which is what ``GET /api/v1/topology?include_external=false`` asks
+    for. PostgreSQL is the only source behind this graph, and :func:`refresh` already
+    degrades to the previous snapshot, so this never raises ``storage_unavailable``.
     """
     moment = _now(now)
     current = _snapshot
@@ -473,12 +521,15 @@ async def snapshot(
         # Nothing was ever built and the rebuild could not read the hosts: the
         # empty graph is returned in the empty-fleet shape but carries the failed
         # refresh's staleness, so it is never mistaken for a fleet with no hosts.
-        return TopologyResponse(nodes=[], links=[], generated_at=moment, stale=_stale)
+        return TopologyResponse(
+            nodes=[], links=[], generated_at=moment, stale=_stale or _incomplete
+        )
 
     generated_at = _generated_at or current.generated_at
-    stale = _stale or (moment - generated_at) > timedelta(
+    aged = (moment - generated_at) > timedelta(
         seconds=STALE_AFTER_REFRESHES * REFRESH_INTERVAL_SECONDS
     )
+    stale = _stale or _incomplete or aged
     if include_external:
         return current.model_copy(update={"stale": stale})
 
@@ -494,14 +545,16 @@ def reset_topology() -> None:
     Not a production operation: the refresh worker rebuilds the snapshot from the
     inventories ingest records, so clearing it loses nothing durable. The counter
     :func:`refresh` watches for a concurrent delete is zeroed with it, so one test's
-    deletes cannot make another test's build look raced.
+    deletes cannot make another test's build look raced. The not-yet-populated marker
+    goes with the snapshot it described, so a cleared cache owes no host an inventory.
     """
-    global _snapshot, _generated_at, _stale, _forgotten_hosts
+    global _snapshot, _generated_at, _stale, _incomplete, _forgotten_hosts
     _inventories.clear()
     _meta.clear()
     _snapshot = None
     _generated_at = None
     _stale = False
+    _incomplete = False
     _forgotten_hosts = 0
 
 
@@ -509,7 +562,11 @@ def stats() -> dict[str, int]:
     """Summarise the cache for a health surface: hosts held, nodes, links, stale.
 
     Cheap enough to call per request: it reads the lengths of the cached objects
-    and does no work of its own.
+    and does no work of its own. ``stale`` is the failed-refresh flag alone: a snapshot
+    that is only not yet populated — a restart has emptied the inventory cache and the
+    reporting hosts have not reported again — came from a successful rebuild, so the
+    ``topology`` job must not read it as a failure on ``GET /api/v1/system/health``
+    (plan 0.7.4). :func:`snapshot` is where that warming window is reported stale.
     """
     current = _snapshot
     return {
@@ -538,6 +595,9 @@ def _build_snapshot(
     which is what lets :func:`refresh` run it in a worker thread while the event
     loop keeps serving requests. Both mappings are the copies ``refresh`` took on
     the loop, so no host can appear, vanish or change under it while it walks them.
+    A host node is marked stale when that host stopped reporting or is reporting with
+    no entry in ``inventories``; the response's own ``stale`` is :func:`refresh`'s and
+    :func:`snapshot`'s to set, so it is false here.
     """
     ports_by_host = {host_id: list(inventory.ports) for host_id, inventory in inventories.items()}
     port_sets = {host_id: frozenset(ports) for host_id, ports in ports_by_host.items()}
@@ -551,7 +611,7 @@ def _build_snapshot(
             label=hosts[host_id].name,
             status=hosts[host_id].status,
             ports=ports_by_host.get(host_id, []),
-            stale=_host_is_stale(hosts[host_id], now),
+            stale=_host_is_stale(hosts[host_id], now, inventory_known=host_id in inventories),
         )
         for host_id in sorted(hosts, key=lambda host_id: (hosts[host_id].name, host_id))
     ]
@@ -843,13 +903,31 @@ def _is_inventory(value: object) -> bool:
     return isinstance(value, InventoryBlock)
 
 
-def _host_is_stale(meta: _HostMeta, now: datetime) -> bool:
-    """Whether a host has stopped reporting (plan 0.4.8 negative case).
+def _inventory_expected(meta: _HostMeta) -> bool:
+    """Whether this process should be holding an inventory for ``meta``'s host.
+
+    A host that is ``up`` or ``degraded`` is reporting, so its inventory belongs in this
+    process's cache, and a host that has also reported at least once carries the
+    ``last_report_at`` that says so. A ``pending`` host has never reported, so an empty
+    node is the truth for it, and a ``down``, ``auth_failed`` or ``disabled`` host is not
+    reporting, so its inventory is not awaited either.
+    """
+    return meta.status in _REPORTING_STATUSES and meta.last_report_at is not None
+
+
+def _host_is_stale(meta: _HostMeta, now: datetime, *, inventory_known: bool = True) -> bool:
+    """Whether a host's node carries ports that cannot be trusted as current.
 
     A host the liveness sweep has marked ``down`` or ``degraded`` is stale by
     definition, and so is one whose last accepted report is older than three
     report intervals even before the sweep has written the new status. Its last
     known ports stay on the node, marked, rather than vanishing from the graph.
+
+    A host that is reporting — so :func:`_inventory_expected` says its inventory belongs
+    in this process's cache — is stale as well when ``inventory_known`` is false: the
+    cache is memory-only (plan 0.4.4 keeps no topology table), so a restart empties it
+    while the ``hosts`` row still reads ``up`` with a recent ``last_report_at``, and the
+    node's empty port list then means "not yet received", not "no open ports".
     """
     if meta.status in {HostStatus.down.value, HostStatus.degraded.value}:
         return True
@@ -857,6 +935,8 @@ def _host_is_stale(meta: _HostMeta, now: datetime) -> bool:
         # A host that has never reported has no last known data to mistrust: its
         # node simply carries no ports yet.
         return False
+    if not inventory_known and _inventory_expected(meta):
+        return True
     threshold = timedelta(seconds=STALE_AFTER_INTERVALS * meta.report_interval_seconds)
     return now - meta.last_report_at > threshold
 

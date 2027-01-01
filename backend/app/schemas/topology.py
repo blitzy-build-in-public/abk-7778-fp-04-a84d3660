@@ -59,8 +59,11 @@ class TopologyNode(BaseModel):
     # that stopped reporting keeps its last known ports here, flagged by `stale`,
     # instead of losing them from the graph (plan 0.4.8 feature 8).
     ports: list[int] = Field(default_factory=list)
-    # Marks a host that stopped reporting: its last known ports are drawn with a
-    # staleness marker rather than removed.
+    # Marks a host whose ports cannot be trusted as current: one that stopped
+    # reporting, whose last known ports are drawn with a staleness marker rather
+    # than removed, or one that is reporting but whose inventory this process has
+    # not received yet — right after a restart, before the host's next report — so
+    # its empty `ports` means "not yet received", not "no open ports".
     stale: bool = False
 
 
@@ -91,8 +94,11 @@ class TopologyResponse(BaseModel):
     ``generated_at`` is when the in-memory snapshot was last rebuilt; the refresh
     worker rebuilds it every 30 seconds (plan 0.7.4). ``stale`` is true when that
     rebuild failed and this is the previous snapshot still being served: the screen
-    must say so rather than showing an empty fleet. An empty ``nodes`` list with
-    ``stale=False`` is the legitimate answer for a fleet whose hosts have not
+    must say so rather than showing an empty fleet. It is true too while the snapshot
+    lacks the inventory of a host that is reporting — the inventory cache is
+    memory-only (plan 0.4.4), so right after a restart the empty ports and links are
+    not yet the fleet's truth until those hosts report again. An empty ``nodes`` list
+    with ``stale=False`` is the legitimate answer for a fleet whose hosts have not
     reported yet.
     """
 

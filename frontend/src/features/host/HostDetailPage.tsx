@@ -5,7 +5,7 @@
  * The route element `router.tsx` mounts for one host. It loads the host summary
  * through `useHost(id)`, renders `HostHeader` above the six sections, renders
  * the `Tabs` primitive over those sections, and hands the body of the screen to
- * the active child route through `<Outlet/>`. Four rules shape the file:
+ * the active child route through `<Outlet/>`. Five rules shape the file:
  *
  * - **Every section is a real URL.** Each tab item carries `to`
  *   (`/hosts/:id/metrics`, `.../containers`, `.../services`, `.../logs`,
@@ -36,6 +36,11 @@
  *   which releases exactly the reference that call added — calling
  *   `unsubscribe` as well would release a second reference another screen may
  *   still be holding for the same host.
+ * - **The page says how to leave it.** The loaded layout opens with a
+ *   `Breadcrumb` navigation holding the link back to the fleet overview, above
+ *   `HostHeader`; the breadcrumb lives here because `HostHeader` holds no
+ *   interactive control. A host that does not exist earns an `h1` heading
+ *   above its state message, so the unknown-host screen is not headingless.
  *
  * The section tabs and the routed outlet are one tab/panel pair (plan 0.6.5,
  * finding CR2-F03): the tab list carries `aria-controls` pointing at the
@@ -47,13 +52,14 @@
  *
  * Composition follows the design-layer contract (plan 0.6.2, 0.6.5): the
  * header, tab list and state messages are the `HostHeader`, `Tabs`,
- * `StateMessage` and `Button` primitives, every colour, space and type value
- * comes from `theme.ts`, and no action on the host lives here — plan 0.9.2 puts
- * every one of them inside a section below the tabs.
+ * `StateMessage` and `Button` primitives, the breadcrumb is the router's own
+ * `Link`, every colour, space and type value comes from `theme.ts`, and no
+ * action on the host lives here — plan 0.9.2 puts every one of them inside a
+ * section below the tabs.
  */
 import { useEffect } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
-import { Outlet, useLocation, useNavigate, useParams } from 'react-router';
+import { Link, Outlet, useLocation, useNavigate, useParams } from 'react-router';
 
 import type { ApiRequestError } from '../../api/client';
 import { useHost } from '../../api/queries';
@@ -120,6 +126,12 @@ const SECTION_PANEL_ID = 'fv-host-section-panel';
 
 /** Accessible name of the page region while the host is not yet on screen. */
 const STATE_REGION_LABEL = 'Host detail';
+
+/** Accessible name of the breadcrumb navigation carrying the fleet link. */
+const BREADCRUMB_LABEL = 'Breadcrumb';
+
+/** Heading the screen shows in place of a host that does not exist. */
+const NOT_FOUND_HEADING = 'Host not found';
 
 /** Push topic carrying this host's status, service and alert summaries (plan 0.4.5). */
 const HOST_TOPIC_PREFIX = 'host:';
@@ -211,10 +223,49 @@ const styles = {
     color: colors.text,
     fontFamily: fonts.body,
   },
+  /*
+   * The breadcrumb and the host header travel as one block above the tab list,
+   * so the page's own `space[5]` gap before the tabs is unchanged.
+   */
+  header: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    minWidth: 0,
+  },
+  breadcrumb: {
+    display: 'flex',
+    minWidth: 0,
+  },
+  /*
+   * The way back to the fleet list is a link: navigation belongs to an anchor,
+   * and the global `*:focus-visible` ring in `styles/tokens.css` supplies its
+   * keyboard focus treatment.
+   */
+  backLink: {
+    color: colors.link,
+    fontFamily: fonts.body,
+    fontSize: fontSizes.sm,
+    lineHeight: lineHeight.tight,
+    textDecoration: 'underline',
+  },
   state: {
     display: 'flex',
     flexDirection: 'column',
+    gap: space[4],
     minWidth: 0,
+  },
+  /*
+   * The unknown-host heading. It stands above the state message rather than in
+   * it, so the screen says what happened with a real heading before the
+   * sentence explains it.
+   */
+  notFoundHeading: {
+    margin: 0,
+    color: colors.text,
+    fontFamily: fonts.body,
+    fontSize: fontSizes.xl,
+    lineHeight: lineHeight.tight,
   },
   /*
    * The routed section's panel. It lays the child out the way the page laid it
@@ -243,10 +294,11 @@ const styles = {
  * ========================================================================== */
 
 /**
- * The `/hosts/:id` layout route: header, the six section tabs and the outlet
- * the active section renders into. It owns the host read, the push
- * subscription and the three states that stand in place of the whole layout;
- * everything on screen below the tab list belongs to a child route.
+ * The `/hosts/:id` layout route: the breadcrumb, the host header, the six
+ * section tabs and the outlet the active section renders into. It owns the host
+ * read, the push subscription and the three states that stand in place of the
+ * whole layout; everything on screen below the tab list belongs to a child
+ * route.
  */
 export function HostDetailPage(): ReactElement {
   const { id } = useParams<{ id: string }>();
@@ -275,6 +327,7 @@ export function HostDetailPage(): ReactElement {
   if (missing) {
     return (
       <section aria-label={STATE_REGION_LABEL} style={styles.state}>
+        <h1 style={styles.notFoundHeading}>{NOT_FOUND_HEADING}</h1>
         <StateMessage kind="error" message={NOT_FOUND_MESSAGE}>
           <Button
             variant="secondary"
@@ -316,7 +369,14 @@ export function HostDetailPage(): ReactElement {
 
   return (
     <section aria-label={`Host ${detail.host.name}`} style={styles.root}>
-      <HostHeader host={detail.host} />
+      <div style={styles.header}>
+        <nav aria-label={BREADCRUMB_LABEL} style={styles.breadcrumb}>
+          <Link to={FLEET_PATH} style={styles.backLink}>
+            {BACK_TO_FLEET_LABEL}
+          </Link>
+        </nav>
+        <HostHeader host={detail.host} />
+      </div>
       <Tabs
         aria-label={TAB_LIST_LABEL}
         items={tabItems(detail.host.id)}

@@ -1,12 +1,13 @@
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
+import type { Plugin } from 'vite'
 
 /**
  * A group of npm packages emitted as one vendor chunk.
  *
  * `packages` matches the package name exactly, `prefixes` matches the start of a
- * package name so a whole family (`d3-scale`, `d3-selection`, …) travels together
- * without listing every member.
+ * package name so a whole family (`@tanstack/react-query`, `@tanstack/query-core`, …)
+ * travels together without listing every member.
  */
 interface VendorChunk {
   readonly chunk: string
@@ -20,11 +21,22 @@ interface VendorChunk {
  *
  * A package listed here lands in the named chunk when a build imports it, and is simply
  * absent from the output when it does not (`three` only arrives with the 3D graph
- * renderer). `d3-*` sits with the charts chunk because `victory-vendor`, Recharts' d3
- * source, owns the arithmetic while the force-graph packages pull the layout and
- * selection modules built on it — one family, one set of instances. Everything not
- * listed keeps Rollup's default chunking, which is what leaves the per-screen lazy
- * chunks intact.
+ * renderer). The three d3 rows are split so neither family drags the other's library in:
+ *
+ * - `vendor-charts` holds Recharts with `victory-vendor`, the d3 source Recharts draws
+ *   its scales and shapes from (`victory-vendor/d3-scale`, `victory-vendor/d3-shape`),
+ *   plus the two d3 packages only a chart reaches, `d3-shape` and `d3-path`.
+ * - `vendor-d3` holds the d3 arithmetic both families import — the scales, arrays,
+ *   interpolators, colour maths and time formatting that `victory-vendor` and
+ *   `force-graph` each request — so there is one set of instances without one library's
+ *   chunk carrying the other's: the topology route loads the force-graph d3 set with no
+ *   Recharts code behind it.
+ * - `vendor-graph` holds `force-graph`'s own d3 packages: the force layout and its
+ *   quadtree/octree trees, selection, drag, zoom, dispatch, transition and the
+ *   chromatic scale, none of which a chart imports.
+ *
+ * Everything not listed keeps Rollup's default chunking, which is what leaves the
+ * per-screen lazy chunks intact.
  */
 const VENDOR_CHUNKS: readonly VendorChunk[] = [
   {
@@ -65,8 +77,25 @@ const VENDOR_CHUNKS: readonly VendorChunk[] = [
       'eventemitter3',
       'decimal.js-light',
       'tiny-invariant',
+      'd3-shape',
+      'd3-path',
     ],
-    prefixes: ['d3-', 'victory-', '@reduxjs/', '@standard-schema/'],
+    prefixes: ['victory-', '@reduxjs/', '@standard-schema/'],
+  },
+  {
+    chunk: 'vendor-d3',
+    packages: [
+      'd3-array',
+      'd3-color',
+      'd3-ease',
+      'd3-format',
+      'd3-interpolate',
+      'd3-scale',
+      'd3-time',
+      'd3-time-format',
+      'd3-timer',
+    ],
+    prefixes: [],
   },
   {
     chunk: 'vendor-graph',
@@ -87,6 +116,16 @@ const VENDOR_CHUNKS: readonly VendorChunk[] = [
       'preact',
       'index-array-by',
       '@tweenjs/tween.js',
+      'd3-force-3d',
+      'd3-quadtree',
+      'd3-octree',
+      'd3-binarytree',
+      'd3-selection',
+      'd3-drag',
+      'd3-zoom',
+      'd3-transition',
+      'd3-dispatch',
+      'd3-scale-chromatic',
     ],
     prefixes: [],
   },
@@ -135,11 +174,50 @@ function manualChunks(id: string): string | undefined {
   return undefined
 }
 
+/**
+ * Removes HTML comments from a document and leaves every other line and tag as it was.
+ *
+ * A comment that fills its own lines — leading indentation, the comment, trailing
+ * horizontal space and the newline after it — is removed with its lines, so no blank line
+ * is left where it stood; a comment sharing a line with markup loses only its own tokens
+ * and keeps the markup around it. Only `<!-- … -->` matches as a comment: `<!doctype html>`
+ * also opens with `<!` and must survive untouched.
+ */
+export function stripHtmlComments(html: string): string {
+  return html.replace(/^[ \t]*<!--[\s\S]*?-->[ \t]*\r?\n|<!--[\s\S]*?-->/gm, '')
+}
+
+/**
+ * A build-only Vite plugin that strips HTML comments from the emitted index document.
+ *
+ * Vite copies index.html into the bundle with its comments intact, and the backend serves
+ * that document at the site root and on every SPA deep link, so a comment written to
+ * explain the shell to a developer in this repository becomes a comment every browser
+ * response carries. The rationale in index.html stays in the source where it documents the
+ * shell; this transform removes it from the built document, and because it strips comments
+ * rather than deleting today's block it also catches any comment a later edit adds. The
+ * shipped bundle carries no internal path or plan id.
+ *
+ * `apply: 'build'` leaves the dev server serving the source document untouched, and
+ * `order: 'post'` runs after Vite's own HTML handling has resolved the hashed script and
+ * modulepreload tags.
+ */
+export function stripHtmlCommentsPlugin(): Plugin {
+  return {
+    name: 'fleetview:strip-html-comments',
+    apply: 'build',
+    transformIndexHtml: {
+      order: 'post',
+      handler: (html) => stripHtmlComments(html),
+    },
+  }
+}
+
 export default defineConfig({
   // The backend serves the built bundle from the site root with an index.html fallback,
   // so the default `base` of '/' is what keeps the client routes resolving; an absolute
   // base would break the deep links the router hands out.
-  plugins: [react()],
+  plugins: [react(), stripHtmlCommentsPlugin()],
   server: {
     // Stated so the dashboard URL is not left to a default that could drift.
     port: 5173,

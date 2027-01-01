@@ -28,8 +28,10 @@ What the suite pins, and why each pin matters:
 * **Unusable samples.** A record whose value is null, NaN, infinite, a bool or a string, or
   whose timestamp is not a datetime, is dropped instead of emitted; a window holding no usable
   record is ``200`` with ``series: []`` and the chosen resolution.
-* **The host lookup.** An unknown ULID and a malformed id are both ``404 not_found``, and the
-  malformed id is refused before either store is queried.
+* **The host lookup.** An unknown ULID is ``404 not_found`` and a malformed id is
+  ``422 invalid_host_id`` with a fixed message that never echoes the rejected text — the one
+  validation semantic a malformed host id answers on a path or in the ``host_ids`` query
+  selection — and it is refused before either store is queried.
 * **An unreachable store.** The ``AppError(storage_unavailable)`` the store raises is answered
   as ``503`` with code ``storage_unavailable`` and no ``series`` member, so an outage cannot
   read as a quiet host (plan 0.3.3).
@@ -746,18 +748,28 @@ MALFORMED_IDS = [
 
 
 @pytest.mark.parametrize("host_id", MALFORMED_IDS)
-async def test_a_malformed_host_id_is_404_not_found_and_issues_no_query(
+async def test_a_malformed_host_id_is_422_invalid_host_id_and_issues_no_query(
     store: FakeStore, host_id: str
 ) -> None:
-    """An id that cannot name a host is refused before the database or the store is asked."""
+    """An id that cannot name a host is ``422 invalid_host_id`` before either store is asked.
+
+    ``hosts.id`` is a 26-character uppercase ULID (plan 0.7.2), so a path id of any other
+    shape is refused by the shared gate with a fixed message and no echo of the caller's
+    text — the same answer a malformed ``host_ids`` selection gives from ``GET /reports/sla``.
+    Neither the host lookup nor the time-series store is reached.
+    """
     session = FakeSession()
     app = _build_app(session)
 
     response = await _get(app, _metrics_path(host_id), params={"family": "cpu"}, headers=_bearer())
 
-    assert response.status_code == 404
+    assert response.status_code == 422
     assert response.json() == {
-        "error": {"code": "not_found", "message": "host not found", "details": {}}
+        "error": {
+            "code": "invalid_host_id",
+            "message": "host_id must be a 26-character uppercase ULID",
+            "details": {},
+        }
     }
     assert host_id not in response.text
     assert session.gets == [(User, USER_ID)]

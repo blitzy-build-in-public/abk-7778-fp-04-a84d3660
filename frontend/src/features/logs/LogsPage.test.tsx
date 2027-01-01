@@ -46,8 +46,14 @@ import type { AuthUser, HostSummary, LogEntry, LogSearchResponse, LogSource } fr
 import { resetAuthForTests } from '../../hooks/useAuth';
 import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
 import type { FetchCall, FetchStub, FetchStubHandlers, StubResponse } from '../../test/render';
-import { DEFAULT_LOG_SEARCH_FILTERS, LOG_PAGE_SIZE, LOG_QUERY_MAX_LENGTH } from './LogSearch';
-import type { LogSearchFilters } from './LogSearch';
+import {
+  DEFAULT_LOG_SEARCH_FILTERS,
+  LOG_PAGE_SIZE,
+  LOG_PAGE_SIZES,
+  LOG_QUERY_MAX_LENGTH,
+} from './LogSearch';
+import type { LogPageSize, LogSearchFilters } from './LogSearch';
+import { tailStoppedSummary } from './LiveTailPanel';
 import { LOG_SEARCH_LIMIT, LogsPage, buildLogSearchParams } from './LogsPage';
 import type { LogSearchQueryState } from './LogsPage';
 
@@ -286,6 +292,45 @@ describe('buildLogSearchParams', () => {
     // all, which is the opposite of the cross-host default (AAP 0.7.3).
     expect(Object.keys(params).sort()).toEqual(['from', 'limit', 'to']);
     expect(LOG_SEARCH_LIMIT).toBe(LOG_PAGE_SIZE);
+    // The default search asks for the default page size, so a form left alone
+    // and the request it produces agree on `limit=100`.
+    expect(params.limit).toBe(100);
+  });
+
+  it.each([
+    { name: 'the smallest offered size', limit: 100 as const },
+    { name: 'the middle offered size', limit: 250 as const },
+    { name: 'the API ceiling', limit: 500 as const },
+  ])('sends $name ($limit) as the limit', ({ limit }) => {
+    const params = buildLogSearchParams({
+      filters: filtersWith({ limit }),
+      window: WINDOW,
+      cursor: null,
+    });
+
+    expect(params.limit).toBe(limit);
+    // A larger page is one request for the same volume: the limit is the only
+    // parameter that grows (AAP 0.7.3).
+    expect(Object.keys(params).sort()).toEqual(['from', 'limit', 'to']);
+  });
+
+  it.each([
+    { name: 'zero', limit: 0 },
+    { name: 'a value between two offered sizes', limit: 40 },
+    { name: 'a value past the API ceiling', limit: 1000 },
+  ])('falls back to the default page size for $name', ({ limit }) => {
+    // `limit` is typed to the offered sizes, so a filter set built outside the
+    // form (restored, hand-built, stale) can only be modelled by widening the
+    // value back to the type: the request must still never carry a size the
+    // form did not offer, which is what the API would clamp at 1-500.
+    const params = buildLogSearchParams({
+      filters: filtersWith({ limit: limit as unknown as LogPageSize }),
+      window: WINDOW,
+      cursor: null,
+    });
+
+    expect(params.limit).toBe(LOG_PAGE_SIZE);
+    expect(Object.keys(params).sort()).toEqual(['from', 'limit', 'to']);
   });
 
   it.each([
@@ -441,6 +486,57 @@ describe('LogsPage: the cross-host search', () => {
     });
     const reset = latestSearch(stub);
     expect([...reset.keys()].sort()).toEqual(['from', 'limit', 'to']);
+  });
+
+  it('offers 100, 250 and 500 lines per page and sends the chosen size only on Search', async () => {
+    const stub = installStub({
+      'GET /api/v1/logs': () => pageResponse([FIRST_ROW], CURSOR_1),
+    });
+
+    renderWithProviders(<LogsPage />);
+    await waitFor(() => {
+      expect(logRequests(stub)).toHaveLength(1);
+    });
+    // The first request carries the default page size; the control offers the
+    // three sizes the API accepts, in order, as labelled options.
+    expect(latestSearch(stub).get('limit')).toBe(String(LOG_PAGE_SIZE));
+    // Wait for the first page to land, so Search is not held in its loading
+    // state when the test presses it.
+    await screen.findByText(FIRST_ROW.message);
+    const pageSize = screen.getByLabelText('Page size');
+    expect(pageSize).toHaveValue(String(LOG_PAGE_SIZE));
+    expect(
+      Array.from((pageSize as HTMLSelectElement).options).map((option) => option.value),
+    ).toEqual(LOG_PAGE_SIZES.map((size) => String(size)));
+    expect(within(pageSize).getAllByRole('option').map((option) => option.textContent)).toEqual([
+      '100 lines',
+      '250 lines',
+      '500 lines',
+    ]);
+
+    fireEvent.change(pageSize, { target: { value: '500' } });
+
+    // The page size is part of the draft: choosing it requests nothing until
+    // Search submits the form (AAP 0.4.5 puts log search on demand).
+    expect(logRequests(stub)).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+
+    await waitFor(() => {
+      expect(logRequests(stub)).toHaveLength(2);
+    });
+    const larger = latestSearch(stub);
+    expect(larger.get('limit')).toBe('500');
+    // The chosen size replaces the default rather than joining it.
+    expect(larger.getAll('limit')).toEqual(['500']);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
+
+    await waitFor(() => {
+      expect(logRequests(stub)).toHaveLength(3);
+    });
+    expect(latestSearch(stub).get('limit')).toBe(String(LOG_PAGE_SIZE));
+    expect(screen.getByLabelText('Page size')).toHaveValue(String(LOG_PAGE_SIZE));
   });
 
   it('refuses a query over the length limit before any request is sent', async () => {
@@ -844,8 +940,8 @@ describe('LogsPage: the live tail', () => {
     );
   });
 
-  it('stops a started tail and returns the card to its idle state', async () => {
-    track(installWebSocketFake());
+  it('stops a live tail but keeps the panel, its buffer and a stopped summary', async () => {
+    const registry = track(installWebSocketFake());
     installStub({
       'POST /api/v1/stream/tickets': () => ({
         body: { ticket: TAIL_TICKET, expires_at: '2026-05-04T10:16:30Z' },
@@ -866,18 +962,124 @@ describe('LogsPage: the live tail', () => {
     fireEvent.change(screen.getByLabelText('Tail source'), { target: { value: '7' } });
     fireEvent.click(screen.getByRole('button', { name: 'Start live tail' }));
 
-    const stop = await screen.findByRole('button', { name: 'Stop live tail' });
-    fireEvent.click(stop);
+    await waitFor(() => {
+      expect(registry.instances).toHaveLength(1);
+    });
+    const socket = registry.last();
+    socket.emitOpen();
+    socket.emitMessage({
+      type: 'log',
+      lines: [
+        { ...FIRST_ROW, id: 9101, message: 'tail line one' },
+        { ...FIRST_ROW, id: 9102, message: 'tail line two' },
+      ],
+      dropped: 0,
+    });
+    expect(await screen.findByText('tail line one')).toBeInTheDocument();
 
+    fireEvent.click(await screen.findByRole('button', { name: 'Stop live tail' }));
+
+    // The panel stays mounted for its source: stopping shows the stopped state
+    // in place instead of unmounting the viewer and discarding the buffer.
+    expect(await screen.findByRole('region', { name: 'Live tail for app' })).toBeInTheDocument();
+    expect(screen.getByTestId('live-tail-status')).toHaveTextContent('Stopped');
+    expect(screen.getByText('Live tail stopped — 2 lines buffered.')).toBeInTheDocument();
+    expect(screen.getByText('tail line one')).toBeInTheDocument();
+    expect(screen.getByText('tail line two')).toBeInTheDocument();
+    // The pick stays chosen so Start can resume the same source, and the
+    // Stop action belongs to a running tail only.
+    expect(screen.getByLabelText('Tail source')).toHaveValue('7');
+    expect(screen.getByRole('button', { name: 'Start live tail' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: 'Stop live tail' })).not.toBeInTheDocument();
+    // Stop closed the one socket and opened no other.
+    expect(socket.closeCalls).toHaveLength(1);
+    expect(registry.instances).toHaveLength(1);
+
+    // Start resumes the same source on a fresh socket; Stop returns again.
+    fireEvent.click(screen.getByRole('button', { name: 'Start live tail' }));
+    await waitFor(() => {
+      expect(registry.instances).toHaveLength(2);
+    });
+    expect(screen.queryByText('Live tail stopped — 2 lines buffered.')).not.toBeInTheDocument();
+    registry.last().emitOpen();
+    await waitFor(() => {
+      expect(screen.getByTestId('live-tail-status')).toHaveTextContent('Live');
+    });
+    fireEvent.click(await screen.findByRole('button', { name: 'Stop live tail' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('live-tail-status')).toHaveTextContent('Stopped');
+    });
+
+    // A pick change while stopped clears the stopped panel with it.
+    fireEvent.change(screen.getByLabelText('Tail source'), { target: { value: '' } });
     expect(
       await screen.findByText('Select a host and a source to follow its log live.'),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole('region', { name: 'Live tail for app' }),
     ).not.toBeInTheDocument();
-    // The pick stays chosen so Start can resume the same source.
-    expect(screen.getByLabelText('Tail source')).toHaveValue('7');
-    expect(screen.getByRole('button', { name: 'Start live tail' })).toBeEnabled();
+  });
+
+  it('asks for the search submit when a host is picked in the form but not yet submitted', async () => {
+    installStub();
+
+    renderWithProviders(<LogsPage />);
+    await screen.findByText(FIRST_ROW.message);
+    await waitFor(() => {
+      expect(screen.getByLabelText('Host')).toBeEnabled();
+    });
+
+    // With no host chosen at all the card still names the missing host.
+    expect(
+      screen.getByText(
+        'Choose a host in the search filters above — a log source belongs to one host.',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('Select a host in the search filters above first.'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'A log source belongs to one host, so the live tail needs a host chosen in the search filters above.',
+      ),
+    ).toBeInTheDocument();
+
+    // A host picked in the Host select without pressing Search names the
+    // search that loads its sources rather than claiming no host is chosen.
+    fireEvent.change(screen.getByLabelText('Host'), { target: { value: HOST_A } });
+
+    expect(
+      await screen.findByText("Choose Search above to load this host's log sources."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Choose Search above to load this host's log sources, then pick a source."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "A log source belongs to one host: choose Search above to load this host's sources.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('Select a host in the search filters above first.'),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        'Choose a host in the search filters above — a log source belongs to one host.',
+      ),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        'A log source belongs to one host, so the live tail needs a host chosen in the search filters above.',
+      ),
+    ).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { count: 0, expected: 'Live tail stopped — 0 lines buffered.' },
+    { count: 1, expected: 'Live tail stopped — 1 line buffered.' },
+    { count: 3, expected: 'Live tail stopped — 3 lines buffered.' },
+  ])('summarises a stopped tail with $count buffered lines', ({ count, expected }) => {
+    expect(tailStoppedSummary(count)).toBe(expected);
   });
 
   it('refuses the tail for a viewer without minting a ticket', async () => {

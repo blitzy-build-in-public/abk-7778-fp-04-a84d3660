@@ -27,7 +27,7 @@ import type { CSSProperties, ReactElement, ReactNode } from 'react';
 import { useNavigate } from 'react-router';
 
 import type { HostLabels, HostStatus, HostSummary, SeriesPoint } from '../../api/types';
-import { Sparkline } from '../../components/charts/Sparkline';
+import { Sparkline } from '../../components/charts/DeferredCharts';
 import type { SparklineTone } from '../../components/charts/Sparkline';
 import { StatusBadge, hostStatusTone } from '../../components/ui/Badge';
 import { Table } from '../../components/ui/Table';

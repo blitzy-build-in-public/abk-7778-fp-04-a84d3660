@@ -23,13 +23,20 @@
  * stores — hex colours become `rgb(...)`, `box-shadow` layers come back with the
  * colour first and every length in `px`, and a `calc()` is folded — so every
  * expectation is derived from the imported token, never from a literal copy.
+ *
+ * The surface is portalled into `document.body` (the same pattern `Modal` uses),
+ * so every query below is scoped there: Testing Library's render container stays
+ * empty, and the portal placement suite pins that the surface sits directly under
+ * `document.body` even when the caller renders the toast inside a table cell or
+ * a form.
  */
 import { fireEvent, render } from '@testing-library/react';
+import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { colors, fonts, fontSizes, lineHeight, radii, shadows, space, zIndex } from '../../theme';
 import DefaultToast, { Toast } from './Toast';
-import type { ToastTone } from './Toast';
+import type { ToastProps, ToastTone } from './Toast';
 
 /** Every tone the primitive claims, so a new one cannot skip the accent assertions. */
 const TONES: readonly ToastTone[] = ['success', 'error', 'info'];
@@ -105,27 +112,32 @@ function cssomValue(property: 'maxWidth' | 'boxShadow', value: string): string {
   return stored;
 }
 
-/** The toast's surface: the single element a render puts under the container. */
-function querySurface(container: HTMLElement): HTMLElement {
-  const surface = container.firstElementChild;
-  if (!(surface instanceof HTMLElement)) {
-    throw new Error('the toast rendered no surface element');
-  }
-  return surface;
-}
-
-/** The message container: the one `role="status"` live region the toast renders. */
-function queryMessage(container: HTMLElement): HTMLElement {
-  const message = container.querySelector('[role="status"]');
+/** The toast's message container: the one `role="status"` live region the toast renders. */
+function queryMessage(root: ParentNode = document.body): HTMLElement {
+  const message = root.querySelector('[role="status"]');
   if (!(message instanceof HTMLElement)) {
     throw new Error('the toast rendered no role="status" message container');
   }
   return message;
 }
 
+/**
+ * The toast's surface: the element wrapping the live region. It is located
+ * through the message rather than through the render container, which stays
+ * empty once the surface is portalled into `document.body` — and locating it
+ * this way keeps the surface's own ancestry observable.
+ */
+function querySurface(root: ParentNode = document.body): HTMLElement {
+  const surface = queryMessage(root).parentElement;
+  if (!(surface instanceof HTMLElement)) {
+    throw new Error('the toast rendered no surface element');
+  }
+  return surface;
+}
+
 /** The accent block: the one decorative span the surface renders. */
-function queryAccent(container: HTMLElement): HTMLElement {
-  const accent = container.querySelector('span[aria-hidden="true"]');
+function queryAccent(root: ParentNode = document.body): HTMLElement {
+  const accent = root.querySelector('span[aria-hidden="true"]');
   if (!(accent instanceof HTMLElement)) {
     throw new Error('the toast rendered no aria-hidden accent block');
   }
@@ -133,13 +145,13 @@ function queryAccent(container: HTMLElement): HTMLElement {
 }
 
 /** Every `<button>` in the tree, in document order. */
-function queryButtons(container: HTMLElement): HTMLButtonElement[] {
-  return Array.from(container.querySelectorAll('button'));
+function queryButtons(root: ParentNode = document.body): HTMLButtonElement[] {
+  return Array.from(root.querySelectorAll('button'));
 }
 
 /** The one button whose visible label is exactly `label`. */
-function queryButton(container: HTMLElement, label: string): HTMLButtonElement {
-  const button = queryButtons(container).find((candidate) => candidate.textContent === label);
+function queryButton(label: string, root: ParentNode = document.body): HTMLButtonElement {
+  const button = queryButtons(root).find((candidate) => candidate.textContent === label);
   if (button === undefined) {
     throw new Error(`the toast rendered no button labelled "${label}"`);
   }
@@ -148,11 +160,9 @@ function queryButton(container: HTMLElement, label: string): HTMLButtonElement {
 
 describe('Toast announcement', () => {
   it.each(TONES)('announces the %s message in a polite status region', (tone) => {
-    const { container, getByRole } = render(
-      <Toast tone={tone} message="Deploy finished" onDismiss={vi.fn()} />,
-    );
+    const { getByRole } = render(<Toast tone={tone} message="Deploy finished" onDismiss={vi.fn()} />);
 
-    const message = queryMessage(container);
+    const message = queryMessage();
 
     expect(message.tagName).toBe('DIV');
     expect(message.getAttribute('role')).toBe('status');
@@ -161,14 +171,14 @@ describe('Toast announcement', () => {
     // One live region, and it is the element the accessibility tree exposes:
     // the outcome is announced once, without taking focus.
     expect(getByRole('status')).toBe(message);
-    expect(container.querySelectorAll('[role="status"]')).toHaveLength(1);
+    expect(document.body.querySelectorAll('[role="status"]')).toHaveLength(1);
     // The controls stay outside the live region, so re-announcing the message
     // never re-reads a button label.
     expect(message.querySelector('button')).toBeNull();
   });
 
   it('renders a non-string message node as given', () => {
-    const { container } = render(
+    render(
       <Toast
         tone="success"
         message={
@@ -180,7 +190,7 @@ describe('Toast announcement', () => {
       />,
     );
 
-    const message = queryMessage(container);
+    const message = queryMessage();
     const emphasis = message.querySelector('strong');
 
     expect(message.textContent).toBe('Deploy finished on sim-a');
@@ -194,9 +204,9 @@ describe('Toast announcement', () => {
 
 describe('Toast tone accent', () => {
   it.each(TONES)('paints the %s accent block from its tone token and hides it', (tone) => {
-    const { container } = render(<Toast tone={tone} message="Saved" onDismiss={vi.fn()} />);
+    render(<Toast tone={tone} message="Saved" onDismiss={vi.fn()} />);
 
-    const accent = queryAccent(container);
+    const accent = queryAccent();
 
     expect(accent.tagName).toBe('SPAN');
     // Decorative: the message text states the outcome, so colour is never the
@@ -218,10 +228,8 @@ describe('Toast surface', () => {
    * render of it is the whole contract.
    */
   function surfaceOf(): HTMLElement {
-    const { container } = render(
-      <Toast tone="info" message="Stream reconnected" onDismiss={vi.fn()} />,
-    );
-    return querySurface(container);
+    render(<Toast tone="info" message="Stream reconnected" onDismiss={vi.fn()} />);
+    return querySurface();
   }
 
   it('anchors the surface to the bottom-end corner at the toast layer', () => {
@@ -269,25 +277,23 @@ describe('Toast surface', () => {
   });
 
   it('renders the accent, then the message, then the Dismiss control', () => {
-    const { container } = render(<Toast tone="info" message="Saved" onDismiss={vi.fn()} />);
-    const surface = querySurface(container);
+    render(<Toast tone="info" message="Saved" onDismiss={vi.fn()} />);
+    const surface = querySurface();
 
     const children = Array.from(surface.children);
     expect(children).toHaveLength(3);
-    expect(children[0]).toBe(queryAccent(container));
-    expect(children[1]).toBe(queryMessage(container));
-    expect(children[2]).toBe(queryButton(container, 'Dismiss'));
+    expect(children[0]).toBe(queryAccent());
+    expect(children[1]).toBe(queryMessage());
+    expect(children[2]).toBe(queryButton('Dismiss'));
   });
 });
 
 describe('Toast controls', () => {
   it('labels the dismiss control Dismiss and reports one dismissal when it is clicked', () => {
     const onDismiss = vi.fn();
-    const { container } = render(
-      <Toast tone="success" message="Deploy finished" onDismiss={onDismiss} />,
-    );
+    render(<Toast tone="success" message="Deploy finished" onDismiss={onDismiss} />);
 
-    const dismiss = queryButton(container, 'Dismiss');
+    const dismiss = queryButton('Dismiss');
 
     // The Button primitive's own <button type="button">: keyboard activation is
     // the native button's, and a toast inside a form never submits it.
@@ -300,17 +306,15 @@ describe('Toast controls', () => {
   });
 
   it('renders Dismiss as the only button when no action is supplied', () => {
-    const { container } = render(
-      <Toast tone="info" message="Stream reconnected" onDismiss={vi.fn()} />,
-    );
+    render(<Toast tone="info" message="Stream reconnected" onDismiss={vi.fn()} />);
 
-    expect(queryButtons(container).map((button) => button.textContent)).toEqual(['Dismiss']);
+    expect(queryButtons().map((button) => button.textContent)).toEqual(['Dismiss']);
   });
 
   it('renders the action beside Dismiss, runs it, and leaves dismissal to the caller', () => {
     const onDismiss = vi.fn();
     const onAction = vi.fn();
-    const { container } = render(
+    render(
       <Toast
         tone="error"
         message="Deploy failed"
@@ -319,12 +323,9 @@ describe('Toast controls', () => {
       />,
     );
 
-    expect(queryButtons(container).map((button) => button.textContent)).toEqual([
-      'View log',
-      'Dismiss',
-    ]);
+    expect(queryButtons().map((button) => button.textContent)).toEqual(['View log', 'Dismiss']);
 
-    fireEvent.click(queryButton(container, 'View log'));
+    fireEvent.click(queryButton('View log'));
 
     expect(onAction).toHaveBeenCalledTimes(1);
     // Whether the toast then dismisses is the caller's choice, so activating the
@@ -383,12 +384,10 @@ describe('Toast auto-dismiss', () => {
 
   it('reports one dismissal when Dismiss is clicked and the timer would have run out', () => {
     const onDismiss = vi.fn();
-    const { container } = render(
-      <Toast tone="success" message="Saved" onDismiss={onDismiss} />,
-    );
+    render(<Toast tone="success" message="Saved" onDismiss={onDismiss} />);
 
     vi.advanceTimersByTime(1000);
-    fireEvent.click(queryButton(container, 'Dismiss'));
+    fireEvent.click(queryButton('Dismiss'));
     expect(onDismiss).toHaveBeenCalledTimes(1);
 
     // Clicking clears the pending timer, so its deadline passes in silence.
@@ -398,14 +397,14 @@ describe('Toast auto-dismiss', () => {
 
   it('reports one dismissal when the timer runs out and Dismiss is then clicked', () => {
     const onDismiss = vi.fn();
-    const { container } = render(<Toast tone="success" message="Saved" onDismiss={onDismiss} />);
+    render(<Toast tone="success" message="Saved" onDismiss={onDismiss} />);
 
     vi.advanceTimersByTime(DEFAULT_AUTO_DISMISS_MS);
     expect(onDismiss).toHaveBeenCalledTimes(1);
 
     // Every click after that tick is a no-op: the dismissal was already reported.
-    fireEvent.click(queryButton(container, 'Dismiss'));
-    fireEvent.click(queryButton(container, 'Dismiss'));
+    fireEvent.click(queryButton('Dismiss'));
+    fireEvent.click(queryButton('Dismiss'));
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
@@ -467,11 +466,9 @@ describe('Toast auto-dismiss', () => {
 
   it('calls nothing further when the toast unmounts after a dismissal click', () => {
     const onDismiss = vi.fn();
-    const { container, unmount } = render(
-      <Toast tone="success" message="Saved" onDismiss={onDismiss} />,
-    );
+    const { unmount } = render(<Toast tone="success" message="Saved" onDismiss={onDismiss} />);
 
-    fireEvent.click(queryButton(container, 'Dismiss'));
+    fireEvent.click(queryButton('Dismiss'));
     expect(onDismiss).toHaveBeenCalledTimes(1);
 
     unmount();
@@ -484,11 +481,99 @@ describe('Toast exports', () => {
   it('exposes the same component as its named and default export', () => {
     expect(DefaultToast).toBe(Toast);
 
+    render(<DefaultToast tone="info" message="Stream reconnected" onDismiss={vi.fn()} />);
+
+    expect(queryMessage().textContent).toBe('Stream reconnected');
+  });
+});
+
+/** A component under test: the two import forms the file exports. */
+type ToastComponent = (props: ToastProps) => ReactElement;
+
+/** One mount context a caller renders a toast from, wrapping the toast element. */
+interface PortalCase {
+  readonly name: string;
+  readonly Component: ToastComponent;
+  readonly wrap: (toast: ReactElement) => ReactElement;
+}
+
+/** The two exports the file carries, so neither import form can skip the portal. */
+const TOAST_EXPORTS: readonly { readonly label: string; readonly Component: ToastComponent }[] = [
+  { label: 'named', Component: Toast },
+  { label: 'default', Component: DefaultToast },
+];
+
+/**
+ * The two DOM positions a caller renders a toast from: a row's ACTIONS cell,
+ * which unmounts with its row, and a form, which a fixed surface rendered in
+ * place would sit inside.
+ */
+const PORTAL_MOUNTS: readonly {
+  readonly label: string;
+  readonly wrap: (toast: ReactElement) => ReactElement;
+}[] = [
+  {
+    label: 'a table row cell',
+    wrap: (toast) => (
+      <table>
+        <tbody>
+          <tr>
+            <td>{toast}</td>
+          </tr>
+        </tbody>
+      </table>
+    ),
+  },
+  {
+    label: 'a form',
+    wrap: (toast) => <form onSubmit={(event) => event.preventDefault()}>{toast}</form>,
+  },
+];
+
+/** The cross product: each export mounted inside each caller position. */
+const PORTAL_CASES: readonly PortalCase[] = TOAST_EXPORTS.flatMap(({ label, Component }) =>
+  PORTAL_MOUNTS.map((mount) => ({
+    name: `mounts the ${label} export rendered inside ${mount.label} directly under document.body`,
+    Component,
+    wrap: mount.wrap,
+  })),
+);
+
+describe('Toast portal placement', () => {
+  it.each(PORTAL_CASES)('$name', ({ Component, wrap }) => {
     const { container } = render(
-      <DefaultToast tone="info" message="Stream reconnected" onDismiss={vi.fn()} />,
+      wrap(<Component tone="success" message="Container stopped" onDismiss={vi.fn()} />),
     );
 
-    expect(queryMessage(container).textContent).toBe('Stream reconnected');
+    const surface = querySurface();
+
+    // The surface is a direct child of body — never a descendant of the cell or
+    // form that rendered it — so no row unmount can take the toast with it and
+    // no stacking context inside the page sits over it.
+    expect(surface.parentElement).toBe(document.body);
+    expect(document.body.contains(surface)).toBe(true);
+    expect(container.contains(surface)).toBe(false);
+    expect(surface.closest('td, form')).toBeNull();
+    // The mounting node is still in the page: the toast is a sibling of it, not
+    // part of its subtree.
+    expect(container.firstElementChild).not.toBeNull();
+    expect(queryMessage().textContent).toBe('Container stopped');
+  });
+
+  it('removes the portalled surface from document.body when it unmounts', () => {
+    const { unmount } = render(
+      <Toast tone="success" message="Container stopped" onDismiss={vi.fn()} />,
+    );
+
+    const surface = querySurface();
+    expect(surface.parentElement).toBe(document.body);
+
+    unmount();
+
+    // React removes a portalled node with the component that owns it, so a
+    // screen that clears its toast leaves nothing behind in body.
+    expect(surface.isConnected).toBe(false);
+    expect(document.body.querySelector('[role="status"]')).toBeNull();
   });
 });
 

@@ -22,15 +22,28 @@
  * a line, with no line at all, or not at all when it carries no usable line and
  * no positive count — and the notice stays once the stream ends.
  *
+ * The dialog cases pin the presentation contract the operator acts on (AAP
+ * 0.6.2, 0.6.5): the stream is a `role="dialog"` / `aria-modal="true"` surface
+ * named for its container, portalled out of the page so it is never appended
+ * below the fold, focus moves into it on open and returns to the opener on
+ * close, Escape and a scrim click both dismiss it through the one `close`
+ * path, and Close works while the socket is still connecting. The dialog is
+ * portalled into `document.body`, outside the render container, so every query
+ * goes through Testing Library's `screen`.
+ *
  * Determinism (AAP 0.14.2): the ticket mint and the socket are the hand-written
  * doubles in `src/test/render.tsx`, nothing reaches the network, no timer is
  * used, and every case builds its own query cache and socket registry.
  */
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
+import { useState } from 'react';
+import type { MouseEvent as ReactMouseEvent, ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Mock } from 'vitest';
 
+import { Button } from '../../components/ui/Button';
 import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
+import { zIndex } from '../../theme';
 import type { FakeWebSocket, FetchStub, WebSocketFakeRegistry } from '../../test/render';
 import {
   ContainerLogDrawer,
@@ -52,6 +65,12 @@ const CONTAINER = { id: '9f2c41d7a6b8', name: 'api-gateway' };
 
 /** The one-use ticket the stubbed `POST /api/v1/stream/tickets` hands back. */
 const TICKET = { ticket: 't-1', expires_at: '2026-05-04T10:16:30Z' };
+
+/** The accessible name the dialog takes from its title. */
+const DIALOG_TITLE = `Logs — ${CONTAINER.name}`;
+
+/** Label of the trigger the focus-return harness renders, as a container row names its action. */
+const OPENER_LABEL = 'Logs';
 
 /**
  * One `log` frame as the server sends it: a line, the `dropped` count of a
@@ -101,25 +120,90 @@ function logBurst(count: number, first = 1): LogFrame[] {
 /** What one mounted drawer hands back for a case to drive and read. */
 interface MountedDrawer {
   socket: FakeWebSocket;
+  /** The render container the dialog portals out of, so a case can assert it did. */
+  container: HTMLElement;
   unmount: () => void;
 }
 
 /**
- * Render the drawer open, wait for the stubbed ticket mint to open its socket
- * and fire the socket's `open` event, so every case starts from a live stream.
+ * Render the drawer open and wait for its stubbed ticket mint to create the
+ * socket, leaving the connection connecting: the state a fast operator meets
+ * between clicking Logs and the stream opening.
  */
-async function mountOpenDrawer(): Promise<MountedDrawer> {
-  const { unmount } = renderWithProviders(
+async function mountDrawer(): Promise<MountedDrawer> {
+  const { container, unmount } = renderWithProviders(
     <ContainerLogDrawer hostId={HOST_ID} container={CONTAINER} open onClose={onClose} />,
   );
   await waitFor(() => {
     expect(registry.instances).toHaveLength(1);
   });
-  const socket = registry.last();
+  return { socket: registry.last(), container, unmount };
+}
+
+/**
+ * The same, with the socket's `open` event fired, so the case starts from a
+ * live stream.
+ */
+async function mountOpenDrawer(): Promise<MountedDrawer> {
+  const mounted = await mountDrawer();
   act(() => {
-    socket.emitOpen();
+    mounted.socket.emitOpen();
   });
-  return { socket, unmount };
+  return mounted;
+}
+
+/**
+ * The opener harness every dialog case that needs a real trigger renders: a
+ * button that opens the dialog and an `onClose` that closes it again, exactly
+ * as a container row and its screen do.
+ *
+ * A real click focuses the trigger before the dialog mounts; jsdom's
+ * `dispatchEvent` leaves focus where it was, so the opener is focused here and
+ * "focus returns to the opener" is assertable rather than accidental. Reporting
+ * to the spy before closing is what lets a case assert both the call and the
+ * result.
+ */
+interface OpenerHarnessProps {
+  readonly onClose: () => void;
+}
+
+function OpenerHarness({ onClose: handleCloseSpy }: OpenerHarnessProps): ReactElement {
+  const [open, setOpen] = useState(false);
+
+  const handleOpen = (event: ReactMouseEvent<HTMLButtonElement>): void => {
+    event.currentTarget.focus();
+    setOpen(true);
+  };
+
+  const handleClose = (): void => {
+    handleCloseSpy();
+    setOpen(false);
+  };
+
+  return (
+    <>
+      <Button onClick={handleOpen}>{OPENER_LABEL}</Button>
+      <ContainerLogDrawer
+        hostId={HOST_ID}
+        container={CONTAINER}
+        open={open}
+        onClose={handleClose}
+      />
+    </>
+  );
+}
+
+/**
+ * The scrim of a dialog: the `aria-hidden` layer behind the surface, the one
+ * marker `Modal` puts on it. `role="dialog"` sits on the surface itself, so
+ * the scrim is a sibling inside the surface's overlay, not a descendant.
+ */
+function scrimOf(dialog: HTMLElement): HTMLElement {
+  const scrim = dialog.parentElement?.querySelector<HTMLElement>('[aria-hidden="true"]') ?? null;
+  if (scrim === null) {
+    throw new Error('Modal rendered no aria-hidden scrim layer');
+  }
+  return scrim;
 }
 
 /**
@@ -378,5 +462,98 @@ describe('container log drawer coalesced dropped frames (plan 0.4.5)', () => {
     expect(screen.queryByRole('log')).not.toBeInTheDocument();
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
     expect(sentFrames(socket)).toEqual([]);
+  });
+});
+
+/* ============================================================================
+ * Dialog presentation (plan 0.6.2, 0.6.5)
+ * ========================================================================== */
+
+describe('container log dialog presentation (plan 0.6.2, 0.6.5)', () => {
+  it('presents the stream as a modal dialog named for its container, portalled out of the page', async () => {
+    const { container } = await mountOpenDrawer();
+
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(dialog).toHaveAccessibleName(DIALOG_TITLE);
+    // A card appended inside the page column is what left the operator looking
+    // at nothing below the fold; the dialog lives on `document.body` instead.
+    // `Modal` puts the dialog role on the panel and the fixed, dialog-layered
+    // positioning on the overlay that centres it.
+    expect(container).not.toContainElement(dialog);
+    expect(document.body).toContainElement(dialog);
+    const overlay = dialog.parentElement;
+    if (overlay === null) {
+      throw new Error('Modal rendered its dialog panel without an overlay');
+    }
+    expect(overlay.parentElement).toBe(document.body);
+    expect(getComputedStyle(overlay).position).toBe('fixed');
+    expect(getComputedStyle(overlay).zIndex).toBe(String(zIndex.dialog));
+  });
+
+  it('moves focus inside the dialog when it opens', async () => {
+    await mountOpenDrawer();
+    const dialog = screen.getByRole('dialog');
+
+    await waitFor(() => {
+      expect(dialog.contains(document.activeElement)).toBe(true);
+    });
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('dismisses on Escape, reporting it once and sending one close frame', async () => {
+    const { socket } = await mountOpenDrawer();
+    const dialog = screen.getByRole('dialog');
+
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(sentFrames(socket)).toEqual([{ type: 'close' }]);
+  });
+
+  it('dismisses on a click on the scrim, once, and not on a click inside the surface', async () => {
+    await mountOpenDrawer();
+    const dialog = screen.getByRole('dialog');
+
+    fireEvent.click(screen.getByRole('heading', { name: DIALOG_TITLE }));
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.click(scrimOf(dialog));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps Close usable while the stream is still connecting', async () => {
+    const { socket } = await mountDrawer();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    // `sendFrame` drops a frame aimed at a socket that is not open rather than
+    // queueing it, so dismissing before the stream opens sends nothing.
+    expect(sentFrames(socket)).toEqual([]);
+  });
+
+  it('returns focus to the Logs button that opened it when the dialog closes', async () => {
+    renderWithProviders(<OpenerHarness onClose={onClose} />);
+    const opener = screen.getByRole('button', { name: OPENER_LABEL });
+
+    fireEvent.click(opener);
+    const dialog = screen.getByRole('dialog');
+    await waitFor(() => {
+      expect(registry.instances).toHaveLength(1);
+    });
+    await waitFor(() => {
+      expect(dialog.contains(document.activeElement)).toBe(true);
+    });
+
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(opener).toHaveFocus();
+    });
   });
 });

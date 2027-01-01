@@ -263,10 +263,18 @@ step, so no screen can ask for a month of 30-second samples.
 
 The two rollups that keep that true are Flux tasks defined in `backend/app/influx/tasks.py` and
 created or repaired by `ensure_tasks`: `raw_to_5m` runs every 5 minutes with a 1-minute offset
-and writes `aggregateWindow(every: 5m, fn: mean, createEmpty: false)` into the 5-minute bucket;
-`5m_to_1h` runs every hour with a 5-minute offset and rolls the 5-minute bucket into the hourly
-one the same way. The offset is what leaves room for a late report without widening the window.
-Alert evaluation never reads either store: it evaluates the report in hand.
+and writes `aggregateWindow(every: 5m, fn: mean, timeSrc: "_start", createEmpty: false)` into
+the 5-minute bucket; `5m_to_1h` runs every hour with a 5-minute offset and rolls the 5-minute
+bucket into the hourly one the same way. Each task ranges over `every`, which inside a task is
+the last complete window on the grid ending at its scheduled instant — `[T-5m, T)` and
+`[T-1h, T)` — and `timeSrc: "_start"` stamps every point with the start of the window it
+summarises, so a 5-minute point sits at `s` for the samples in `[s, s+5m)` and the hourly task's
+`[H, T)` covers exactly the twelve 5-minute points of the hour. The offset leaves room for a
+late report without widening the window: the task executes its offset after the scheduled
+instant while `now()` and the range still end there. A chart read of a rollup bucket returns
+those stored points as stored — the resolution is the bucket — because an `aggregateWindow`
+over them would re-window points that already lie on the grid and relabel each to the next
+window's stop. Alert evaluation never reads either store: it evaluates the report in hand.
 
 ### Read path: reports, SLA and incidents
 

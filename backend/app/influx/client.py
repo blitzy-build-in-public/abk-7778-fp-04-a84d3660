@@ -7,7 +7,10 @@ goes through :class:`InfluxStore`; nothing else in ``app`` imports an
 logged, never placed in a Flux string, never formatted into an
 :class:`~app.schemas.common.AppError` message and never returned by a method:
 every error string passes through :func:`app.settings.redact` before it reaches
-a log line or an error.
+a log line, and the driver's exception text reaches nothing else. An
+``AppError`` raised here carries a fixed operator-facing sentence and the
+``operation`` in its details, never anything the exception said, because a
+transport error names the store's host, port and TLS mode (plan 0.7.3, 0.14.1).
 
 Transport is the async client for all request-path work, so no blocking call
 sits on the event loop (plan 0.14.1). The synchronous admin client exists only
@@ -56,6 +59,15 @@ does not spool forever (plan 0.14.1). ``408`` and ``429`` stay availability
 answers. A read failure stays ``storage_unavailable``: a chart endpoint reports
 the store unavailable rather than an empty chart.
 
+Every one of those errors carries a fixed operator-facing message —
+``"time-series store unavailable while writing samples"``,
+``"time-series store rejected the samples"`` or
+``"time-series store unavailable while querying"`` — because the API contract
+asks for a short message with a stable code, while the driver's own text names
+the store's host, port and TLS mode (plan 0.7.3, 0.14.1). The redacted driver
+detail goes to the WARNING log line and to nowhere else: not into the message,
+not into ``details`` and not into the response body.
+
 Bootstrap
 ---------
 :meth:`InfluxStore.ensure_buckets` and :meth:`InfluxStore.ensure_tasks` are
@@ -101,16 +113,22 @@ module:
 8. a write failing with a 5xx (an ``InfluxDBError`` whose
    ``response.status`` is 503, or an ``ApiException`` with ``status`` 503), a
    connection error or a timeout is retried once and then raises
-   ``AppError(ErrorCode.storage_unavailable, 503)``; a write rejected with a
-   ``4xx`` other than ``408`` and ``429`` raises
+   ``AppError(ErrorCode.storage_unavailable, 503)`` whose message is exactly
+   ``"time-series store unavailable while writing samples"``; a write rejected
+   with a ``4xx`` other than ``408`` and ``429`` raises
    ``AppError(ErrorCode.validation_error, 422)`` with
    ``details={"operation": "write", "status": <code>, "retryable": False}``
-   after one attempt; ``408``, ``429`` and a fault with no HTTP status stay
-   ``storage_unavailable`` and are never retried; neither the raised message
-   nor a log line contains the token;
+   and the message ``"time-series store rejected the samples"`` after one
+   attempt; ``408``, ``429`` and a fault with no HTTP status stay
+   ``storage_unavailable`` and are never retried; the redacted driver detail
+   reaches the WARNING log line only — never the message, the details or the
+   response body — and neither the raised message nor a log line contains the
+   token;
 9. ``query`` flattens a ``TableList`` of two ``FluxTable`` objects (3 + 2
    records) and a plain record list into one flat list, and a failing query
-   raises ``AppError(storage_unavailable, 503)``;
+   raises ``AppError(storage_unavailable, 503)`` whose message is exactly
+   ``"time-series store unavailable while querying"`` with the redacted driver
+   detail on the WARNING log line alone;
 10. ``ensure_buckets`` creates the three missing buckets with the retention
     and shard-group seconds of ``BUCKET_SPECS``, creates nothing on a second
     call, converges an existing bucket whose readable retention or shard-group
@@ -684,8 +702,10 @@ class InfluxStore:
         raised immediately as ``AppError(validation_error, 422)``: a bad token,
         a malformed line protocol, a field-type conflict or a sample outside the
         retention window cannot succeed on a retry, and answering ``503`` would
-        make the agent spool that report for ever (plan 0.14.1). No message
-        carries the token.
+        make the agent spool that report for ever (plan 0.14.1). Both errors
+        carry a fixed operator-facing sentence — no message carries the token or
+        anything else the driver said, and the redacted driver detail is logged
+        server-side only (plan 0.7.3, 0.4.7).
         """
         if not points:
             return
@@ -697,12 +717,16 @@ class InfluxStore:
         """Write one bounded chunk, retrying a retryable failure exactly once.
 
         A retryable failure — a transport error, a timeout or a 5xx — is retried
-        once and then raised as ``storage_unavailable`` (``503``) so the agent
-        spools. A ``4xx`` other than ``408`` and ``429`` is a permanent
+        once and then raised as ``storage_unavailable`` (``503``) with the fixed
+        message ``"time-series store unavailable while writing samples"`` so the
+        agent spools. A ``4xx`` other than ``408`` and ``429`` is a permanent
         rejection and is raised as ``validation_error`` (``422``) with
-        ``retryable: False`` in its details and no second attempt, so a defect
-        is not retried for ever. The detail is redacted before it reaches the
-        log or the error.
+        ``retryable: False`` in its details, the fixed message
+        ``"time-series store rejected the samples"`` and no second attempt, so a
+        defect is not retried for ever. The redacted driver detail reaches the
+        WARNING log line only: it names the store's host, port and TLS mode, so
+        nothing the exception said is put into the message, the details or the
+        response body (plan 0.7.3, 0.14.1).
         """
         retried = False
         while True:
@@ -724,16 +748,20 @@ class InfluxStore:
                 detail = redact(str(exc)).strip() or type(exc).__name__
                 logger.warning("InfluxDB write failed: %s", detail)
                 status = _http_status(exc)
+                # The message stays a fixed operator-facing sentence: the driver's
+                # text names the store's host, port and TLS mode, so the redacted
+                # detail logged above stays server-side, while the operation in the
+                # details already tells the client which path failed (plan 0.7.3).
                 if status is not None and 400 <= status < 500 and status not in (408, 429):
                     raise AppError(
                         code=ErrorCode.validation_error,
-                        message=f"time-series store rejected the samples: {detail}",
+                        message="time-series store rejected the samples",
                         status_code=422,
                         details={"operation": "write", "status": status, "retryable": False},
                     ) from exc
                 raise AppError(
                     code=ErrorCode.storage_unavailable,
-                    message=f"time-series store unavailable while writing samples: {detail}",
+                    message="time-series store unavailable while writing samples",
                     status_code=503,
                     details={"operation": "write"},
                 ) from exc
@@ -753,15 +781,23 @@ class InfluxStore:
         reports as the store being unavailable. A read is not retried: the
         browser has an error state, and silently doubling a chart's latency is
         worse.
+
+        The message is the fixed sentence
+        ``"time-series store unavailable while querying"`` and the redacted
+        driver detail is logged server-side only: the driver's text names the
+        store's host, port and TLS mode, while the API contract asks for a short
+        operator-facing message with a stable code (plan 0.7.3, 0.14.1).
         """
         try:
             result = await self._query_api().query(flux)
         except Exception as exc:
+            # The detail is redacted and logged here only: nothing the exception
+            # said reaches the message, the details or the response body.
             detail = redact(str(exc)).strip() or type(exc).__name__
             logger.warning("InfluxDB query failed: %s", detail)
             raise AppError(
                 code=ErrorCode.storage_unavailable,
-                message=f"time-series store unavailable while querying: {detail}",
+                message="time-series store unavailable while querying",
                 status_code=503,
                 details={"operation": "query"},
             ) from exc

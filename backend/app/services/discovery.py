@@ -32,12 +32,15 @@ One row per service, one event per transition
 ``services`` is unique on ``(host_id, signature, unit)`` NULLS NOT DISTINCT, so a
 host without systemd — every simulated host, which reports ``systemd: false``
 with an empty unit list (plan 0.10.1) — keeps exactly one row per service with
-``unit IS NULL`` instead of inserting a new row per report. The lookup therefore
-compares the unit with ``IS NOT DISTINCT FROM`` and never with ``==``:
-``NULL IS NOT DISTINCT FROM NULL`` is true where ``NULL = NULL`` is not.
-``services_health_events`` is a transition log, not a sample log (plan 0.7.2):
-an event is appended only when the status differs from the service's latest
-event, so a service that stayed ``ok`` for a day has one event.
+``unit IS NULL`` instead of inserting a new row per report. The row is written
+with one ``INSERT ... ON CONFLICT ON CONSTRAINT uq_services_host_signature_unit
+DO UPDATE``, so that constraint is the only place the identity is decided:
+PostgreSQL treats a null unit as equal to its own null, and two overlapping
+reports for one host cannot both insert the same service — the second updates
+the row the first created (plan 0.7.2). ``services_health_events`` is a
+transition log, not a sample log (plan 0.7.2): an event is appended only when
+the status differs from the service's latest event, so a service that stayed
+``ok`` for a day has one event.
 
 What a generic detection holds
 -------------------------------
@@ -77,6 +80,7 @@ from typing import Final
 
 from sqlalchemy import insert, select
 from sqlalchemy.dialects.postgresql import distinct_on
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Host, Service, ServiceHealthEvent
@@ -674,44 +678,41 @@ async def _upsert_service(
 ) -> int:
     """Return the id of the host's row for ``detected``, inserting it when absent.
 
-    The lookup compares the unit with ``IS NOT DISTINCT FROM``: a host without
-    systemd reports no unit and ``NULL = NULL`` is not true in SQL, so an equality
-    comparison would miss the row and insert a fresh one on every report,
-    multiplying the host's services by its report count. ``first_seen_at`` is set
-    once and never rewritten; ``last_seen_at`` and the display name follow what
-    the host reported.
+    One statement, with the table's identity constraint doing the matching:
+    ``uq_services_host_signature_unit`` is ``UNIQUE NULLS NOT DISTINCT (host_id,
+    signature, unit)``, so PostgreSQL treats two null units as equal and resolves a
+    systemd-less host's report onto the row it already has instead of inserting a
+    second one. Reading the row and then inserting it would be a check-then-act that
+    re-implements that constraint in application code: discovery is not serialised
+    per host, so two overlapping reports for one host — a spooled replay meeting a
+    live report, or a client retry — could both miss the read and the loser would
+    fail on the constraint, rolling back its discovery savepoint and failing the
+    ingest discovery stage. ``first_seen_at`` is written by the insert alone and is
+    absent from the update set, so it is never rewritten; ``last_seen_at`` and the
+    display name follow what the host reported.
 
     The status the row was last recorded at is not read here: the caller resolves
     the newest health event of every service the report touches in one batched
     read over the upserted rows, so a report costs one health-event query rather
     than one per candidate.
     """
-    statement = select(Service).where(
-        Service.host_id == host_id,
-        Service.signature == detected.signature,
-        Service.unit.is_not_distinct_from(detected.unit),
-    )
-    existing = (await session.execute(statement)).scalar_one_or_none()
-    if existing is None:
-        created = await session.execute(
-            insert(Service)
-            .values(
-                host_id=host_id,
-                signature=detected.signature,
-                display_name=detected.display_name,
-                unit=detected.unit,
-                first_seen_at=moment,
-                last_seen_at=moment,
-            )
-            .returning(Service.id)
+    statement = (
+        pg_insert(Service)
+        .values(
+            host_id=host_id,
+            signature=detected.signature,
+            display_name=detected.display_name,
+            unit=detected.unit,
+            first_seen_at=moment,
+            last_seen_at=moment,
         )
-        return int(created.scalar_one())
-
-    service_id = int(existing.id)
-    existing.last_seen_at = moment
-    if existing.display_name != detected.display_name:
-        existing.display_name = detected.display_name
-    return service_id
+        .on_conflict_do_update(
+            constraint="uq_services_host_signature_unit",
+            set_={"last_seen_at": moment, "display_name": detected.display_name},
+        )
+        .returning(Service.id)
+    )
+    return int((await session.execute(statement)).scalar_one())
 
 
 async def _other_services(
@@ -853,9 +854,11 @@ async def apply_inventory(
     1. Match the catalogue against the report's units, processes and listening
        sockets, folding the agent's own ``signals`` in (the catalogue owns
        identity, the signals supply probe results).
-    2. Upsert one ``services`` row per detection, comparing the unit with
-       ``IS NOT DISTINCT FROM`` so a systemd-less host keeps one row per service
-       and ``first_seen_at`` is never rewritten.
+    2. Upsert one ``services`` row per detection with one ``INSERT ... ON CONFLICT
+       ON CONSTRAINT uq_services_host_signature_unit DO UPDATE``: the table's NULLS
+       NOT DISTINCT identity keeps a systemd-less host to one row per service, a
+       concurrent report for the same service updates that row instead of failing
+       on the constraint, and ``first_seen_at`` is never rewritten.
     3. Read the newest ``services_health_events`` row of every service the report
        touches — the candidates and the host's stale rows — in one batched query,
        then compute each candidate's health and append an event **only when the
@@ -1024,9 +1027,17 @@ async def list_services(
     An empty list is a valid answer and never a 404: a host that runs nothing the
     catalogue recognises, and a fleet whose hosts have not reported yet, both read
     as no services (plan 0.4.8). ``status`` is the status recorded by the
-    service's latest health event — ``unknown`` for a service that has none — and
-    ``last_check`` is that event's timestamp, so a never-probed service is
-    distinguishable from a healthy one.
+    service's latest health event — ``unknown`` for a service that has none.
+
+    ``last_check`` is when discovery last evaluated the service: the backend
+    receipt time of the host's latest accepted report (``hosts.last_report_at``),
+    which every accepted report advances because it re-evaluates every service row
+    the host has — the candidates and the stale rows alike. Health events are
+    written only on a status change (plan 0.7.2), so an event's ``created_at``
+    stays at the discovery time for a service that stays healthy and would age
+    without bound; the event is the fallback for a row whose host carries no
+    report yet, and a service with no event at all has never been probed, so its
+    ``last_check`` is ``None`` and it stays distinguishable from a healthy one.
 
     ``ports`` and ``process`` come from the last detection this process saw for
     the service, not from the database: a port's evidence is the open socket and a
@@ -1035,7 +1046,9 @@ async def list_services(
     only by a unit or an agent signal.
     """
     page_size = _page_size(limit)
-    statement = select(Service, Host.name).join(Host, Host.id == Service.host_id)
+    statement = select(Service, Host.name, Host.last_report_at).join(
+        Host, Host.id == Service.host_id
+    )
     if host_id is not None:
         statement = statement.where(Service.host_id == host_id)
     if signature is not None:
@@ -1051,6 +1064,7 @@ async def list_services(
     items: list[ServiceWithStatus] = []
     for row in rows:
         service = row[0]
+        host_last_report_at = row[2]
         event = latest.get(int(service.id))
         status = _status_of(event.status if event is not None else None)
         remembered = _remembered(service.host_id, service.signature, service.unit)
@@ -1068,7 +1082,12 @@ async def list_services(
                     process=remembered.process,
                 ),
                 status=status,
-                last_check=event.created_at if event is not None else None,
+                # The host's latest receipt instant rather than the event's: an event is
+                # written only on a status change, so a healthy service's newest event
+                # stays at its discovery time while every report re-checks it.
+                last_check=(
+                    (host_last_report_at or event.created_at) if event is not None else None
+                ),
             )
         )
     return items

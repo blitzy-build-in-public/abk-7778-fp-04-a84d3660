@@ -23,8 +23,10 @@ What the suite pins:
   clock, with a future ``stop`` clamped to ``now`` and an over-wide window refused as
   ``invalid_range`` rather than answered as an empty series (plan 0.4.4, 0.3.3).
 * **The rendered per-family pipeline**: bucket, range, measurement, host filter, the
-  ``cpu=cpu-total`` aggregate filter, the family's kept tag columns, the rollup aggregate and
-  its absence on the raw bucket, the closing sort, and the RFC3339 UTC bound literals.
+  ``cpu=cpu-total`` aggregate filter, the family's kept tag columns, the absence of any
+  aggregate at any resolution — the rollup buckets already hold one aggregated point per
+  window, so re-windowing them would relabel every point to the next window's stop — the
+  closing sort, and the RFC3339 UTC bound literals.
 * **No client-supplied step**: no builder in the module declares a ``step`` parameter, and one
   window rendered at two resolutions differs only where the resolution decides.
 * **The injection refusal**: ``host_id`` is the only interpolated value in a query and it is
@@ -482,25 +484,28 @@ def test_metric_query_filters_only_the_measurement_and_the_host_for_the_other_fa
     assert f'r.host_id == "{HOST_ID}"' in query
 
 
+@pytest.mark.parametrize("family", ["cpu", "mem", "disk", "net"])
 @pytest.mark.parametrize(
-    ("resolution", "every", "bucket_attribute"),
+    ("resolution", "bucket_attribute"),
     [
-        pytest.param(Resolution.five_minutes, "5m", "influx_bucket_5m", id="five-minutes"),
-        pytest.param(Resolution.one_hour, "1h", "influx_bucket_1h", id="one-hour"),
+        pytest.param(Resolution.raw, "influx_bucket_raw", id="raw"),
+        pytest.param(Resolution.five_minutes, "influx_bucket_5m", id="five-minutes"),
+        pytest.param(Resolution.one_hour, "influx_bucket_1h", id="one-hour"),
     ],
 )
-def test_metric_query_windows_a_rollup_bucket_and_leaves_the_raw_bucket_unwindowed(
-    resolution: Resolution, every: str, bucket_attribute: str, settings: Settings
+def test_metric_query_leaves_every_resolution_unwindowed(
+    family: str, resolution: Resolution, bucket_attribute: str, settings: Settings
 ) -> None:
-    """A rollup read aggregates with ``createEmpty: false``; a raw read adds no aggregate."""
+    """No chart read aggregates: each bucket already holds one point per interval or window.
+
+    A five-minute or hourly point is stored at its window's start by the rollup tasks, so an
+    ``aggregateWindow`` here would re-window it on the epoch grid and relabel it to the next
+    window's stop.
+    """
     start = NOW - timedelta(days=2)
-    query = metric_query("disk", HOST_ID, start, NOW, resolution)
+    query = metric_query(family, HOST_ID, start, NOW, resolution)
     assert query.startswith(f'from(bucket: "{getattr(settings, bucket_attribute)}")')
-    assert f"|> aggregateWindow(every: {every}, fn: mean, createEmpty: false)" in query
-    assert query.count("aggregateWindow(") == 1
-    raw = metric_query("disk", HOST_ID, start, NOW, Resolution.raw)
-    assert "aggregateWindow" not in raw
-    assert raw.startswith(f'from(bucket: "{settings.influx_bucket_raw}")')
+    assert "aggregateWindow" not in query
 
 
 def test_metric_query_renders_the_resolution_it_is_given(settings: Settings) -> None:
@@ -510,16 +515,13 @@ def test_metric_query_renders_the_resolution_it_is_given(settings: Settings) -> 
     medium = metric_query("mem", HOST_ID, start, NOW, Resolution.five_minutes)
     assert f'from(bucket: "{settings.influx_bucket_1h}")' in coarse
     assert f'from(bucket: "{settings.influx_bucket_5m}")' in medium
-    assert "aggregateWindow(every: 1h, fn: mean, createEmpty: false)" in coarse
-    assert "aggregateWindow(every: 5m, fn: mean, createEmpty: false)" in medium
     differing = [
         line
         for line, other in zip(coarse.splitlines(), medium.splitlines(), strict=True)
         if line != other
     ]
-    assert len(differing) == 2
+    assert len(differing) == 1
     assert differing[0].startswith("from(bucket:")
-    assert differing[1].strip().startswith("|> aggregateWindow(every:")
 
 
 def test_metric_query_takes_no_client_supplied_step() -> None:
@@ -545,7 +547,8 @@ def test_metric_query_accepts_the_wire_spelling_of_a_resolution(settings: Settin
     """The spellings the API echoes back are accepted, not only the enum members."""
     query = metric_query("mem", HOST_ID, NOW - timedelta(days=2), NOW, "5m")
     assert query.startswith(f'from(bucket: "{settings.influx_bucket_5m}")')
-    assert "aggregateWindow(every: 5m, fn: mean, createEmpty: false)" in query
+    assert "aggregateWindow" not in query
+    assert query.endswith('sort(columns: ["_time"])')
 
 
 @pytest.mark.parametrize("host_id", HOSTILE_HOST_IDS)

@@ -22,16 +22,24 @@
  *   its own words — the age of a host's last report, say. Its typography
  *   belongs to the caller.
  *
- * `colors.critical` is the error accent and is reserved for it, so a red mark
- * keeps meaning something is wrong (plan 0.7.5). The error sentence itself is
- * painted with `colors.criticalText`: `critical` measures 2.76:1 on the dark
- * surfaces and is below the 4.5:1 AA minimum for text, which `theme.ts`
- * documents and `Field` follows for its validation messages.
+ * Status colour stays reserved for status, so a red mark keeps meaning
+ * something is wrong (plan 0.7.5): the error sentence is painted with the
+ * readable `colors.criticalText` rather than the `colors.critical` fill, which
+ * measures 2.76:1 on the dark surfaces and is below the 4.5:1 AA minimum for
+ * text, as `theme.ts` documents and `Field` follows for its validation
+ * messages.
+ *
+ * No decorative marker sits above the sentence, which is why the layout reads
+ * as text rather than as a bullet list: the primitive previously drew an 8 px
+ * circle in the kind's accent, and on `empty` and `loading` that accent was
+ * `colors.textMuted`, so a lone grey dot read as a stray bullet instead of an
+ * intentional affordance. The message's own tone and the column's `space` gap
+ * carry the state now.
  *
  * Every value below comes from `theme.ts` and this file writes no colour,
- * length, radius, shadow or font literal of its own (plan 0.6.5). The marker is
- * static: the design layer defines no animation, and plan 0.6.3 confines motion
- * to hover and state transitions.
+ * length, radius, shadow or font literal of its own (plan 0.6.5). Nothing here
+ * animates: the design layer defines no animation, and plan 0.6.3 confines
+ * motion to hover and state transitions.
  */
 import type { CSSProperties, ReactElement, ReactNode } from 'react';
 
@@ -43,7 +51,7 @@ export type StateMessageKind = 'empty' | 'error' | 'loading';
 
 /** Props of {@link StateMessage}. */
 export interface StateMessageProps {
-  /** Which state the surface is in; selects the role, the default message and the accent. */
+  /** Which state the surface is in; selects the role, the default message and the message tone. */
   kind: StateMessageKind;
   /** Sentence explaining the state. Defaults per kind, so a caller may omit it. */
   message?: string;
@@ -73,21 +81,13 @@ const ROLE_BY_KIND: Record<StateMessageKind, 'alert' | 'status'> = {
 /**
  * Sentence colour per kind: muted secondary text for `empty` and `loading`,
  * the readable critical tone for `error`, the same pairing `Field` gives a
- * validation message.
+ * validation message. With no marker beside it, this tone is what separates a
+ * failure from an ordinary empty or busy surface, so the status fills stay
+ * reserved for status (plan 0.7.5).
  */
 const MESSAGE_COLORS: Record<StateMessageKind, string> = {
   empty: colors.textMuted,
   error: colors.criticalText,
-  loading: colors.textMuted,
-};
-
-/**
- * Marker accent per kind. `colors.critical` is the error accent and nothing
- * else's, so a red mark always means something is wrong (plan 0.7.5).
- */
-const ACCENT_COLORS: Record<StateMessageKind, string> = {
-  empty: colors.textMuted,
-  error: colors.critical,
   loading: colors.textMuted,
 };
 
@@ -112,19 +112,6 @@ const ROOT_STYLE: CSSProperties = {
   boxShadow: shadows[1],
   textAlign: 'center',
   minWidth: 0,
-};
-
-/**
- * Static marker: the largest radius token rounds the square box into a circle,
- * the same construction `Button`'s busy marker uses, so the two read as one
- * indicator. No keyframes exist in the design layer, so nothing animates here.
- */
-const MARKER_STYLE: CSSProperties = {
-  display: 'inline-block',
-  inlineSize: space[2],
-  blockSize: space[2],
-  flex: 'none',
-  borderRadius: radii.lg,
 };
 
 const MESSAGE_STYLE: CSSProperties = {
@@ -155,8 +142,8 @@ function isPresent(node: ReactNode): boolean {
 }
 
 /**
- * Names an empty, loading or failed surface: the marker in the state's accent,
- * the message, an optional caller explanation and an optional retry action.
+ * Names an empty, loading or failed surface: the message in the kind's tone, an
+ * optional caller explanation and an optional retry action.
  */
 export function StateMessage({
   kind,
@@ -166,12 +153,10 @@ export function StateMessage({
 }: StateMessageProps): ReactElement {
   const text = message !== undefined && message !== '' ? message : DEFAULT_MESSAGES[kind];
   const loading = kind === 'loading';
-  const markerStyle: CSSProperties = { ...MARKER_STYLE, backgroundColor: ACCENT_COLORS[kind] };
   const messageStyle: CSSProperties = { ...MESSAGE_STYLE, color: MESSAGE_COLORS[kind] };
 
   return (
     <div role={ROLE_BY_KIND[kind]} aria-busy={loading ? true : undefined} style={ROOT_STYLE}>
-      <span aria-hidden="true" style={markerStyle} />
       <p style={messageStyle}>{text}</p>
       {isPresent(children) ? <div style={DETAIL_STYLE}>{children}</div> : null}
       {onRetry === undefined ? null : (

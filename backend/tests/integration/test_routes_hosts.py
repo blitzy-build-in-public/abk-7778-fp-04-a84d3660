@@ -35,6 +35,9 @@ touch, because a browser subscribes to ``host:<id>`` and the hub will not accept
 has not been told exists. Listing, reading and creating a host mark it there and deleting
 one forgets it, asserted through the hub's own ``unknown_host_ids`` gate, and
 ``reset_singletons`` clears the cache around each test so no entry crosses a test boundary.
+Deleting a host forgets the ports and process name ``app.services.discovery`` remembered for
+it in its own bounded process map as well, because that map is not part of the row cascade,
+and ``reset_discovery_state`` clears it around each test.
 
 The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
 migrations build and it is truncated around every test, the requests go through the real
@@ -71,6 +74,7 @@ from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.agent_hub.protocol import FrameType
+from app.api import deps as deps_module
 from app.db.models import (
     Base,
     Deployment,
@@ -81,11 +85,12 @@ from app.db.models import (
     ServiceCheck,
 )
 from app.db.session import get_session
-from app.schemas.agent import InventoryBlock, LogSourceInfo
+from app.schemas.agent import InventoryBlock, ListeningPort, LogSourceInfo, ProcessInfo
 from app.schemas.common import ErrorCode
 from app.schemas.logs import LogTailFrame
+from app.security.ratelimit import Limiter
 from app.security.tokens import auth_failures
-from app.services import actions, realtime, topology
+from app.services import actions, discovery, realtime, topology
 from app.services import logs as logs_service
 from tests.conftest import FakeAgentRegistry
 
@@ -114,6 +119,14 @@ def _fresh_topology() -> Iterator[None]:
     topology.reset_topology()
     yield
     topology.reset_topology()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_discovery_detections() -> Iterator[None]:
+    """Start and end each test with no host's detection remembered by the discovery module."""
+    discovery.reset_discovery_state()
+    yield
+    discovery.reset_discovery_state()
 
 
 @pytest.fixture(autouse=True)
@@ -1141,6 +1154,60 @@ async def test_deleting_a_host_forgets_it_from_the_realtime_hub(
     assert realtime.hub.unknown_host_ids([topic]) == [database.host_id]
 
 
+# ----------------------------------------- host delete: discovery's remembered detections
+#
+# The ports a service listens on and the process name the catalogue matched are not
+# columns of ``services`` (plan 0.7.2): the socket and the running process are the evidence
+# for them, so ``app.services.discovery`` keeps the last detection per host in a bounded
+# process map of its own. The host's rows cascade away with the delete while that map does
+# not, so the route forgets the host there too. ``list_services`` answers no rows for a host
+# whose ``services`` rows the cascade has already removed, which is why the map is what the
+# assertion reads beside that empty list.
+
+
+async def test_deleting_a_host_forgets_the_detections_discovery_remembered(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    database: _Database,
+) -> None:
+    """``DELETE /hosts/{id}`` drops the ports and process name remembered for the host."""
+    host = await database.session.get(Host, database.host_id)
+    assert host is not None
+    await discovery.apply_inventory(
+        database.session,
+        host,
+        InventoryBlock(
+            hostname=HOST_NAME,
+            listening_ports=[
+                ListeningPort(
+                    protocol="tcp",
+                    address="127.0.0.1",
+                    port=6379,
+                    pid=55,
+                    process="redis-server",
+                )
+            ],
+            processes=[ProcessInfo(pid=55, name="redis-server")],
+        ),
+        now=NOW,
+    )
+    await database.session.commit()
+
+    remembered = await discovery.list_services(database.session, host_id=database.host_id)
+    assert [
+        (item.service.signature, item.service.ports, item.service.process) for item in remembered
+    ] == [("redis", [6379], "redis-server")]
+    assert database.host_id in discovery._detections_by_host
+
+    deleted = await client.request(
+        "DELETE", f"/api/v1/hosts/{database.host_id}", headers=admin_headers
+    )
+
+    assert deleted.status_code == 204
+    assert await discovery.list_services(database.session, host_id=database.host_id) == []
+    assert database.host_id not in discovery._detections_by_host
+
+
 # ------------------------------------------------------------------- store outage
 #
 # While PostgreSQL is unreachable the ``users`` row ``app.api.deps.get_current_user`` reads
@@ -1827,8 +1894,17 @@ async def test_the_host_action_routes_share_the_per_user_host_action_limit(
     operator_headers: dict[str, str],
     database: _Database,
     fake_registry: FakeAgentRegistry,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The 31st host action in a minute is refused ``429`` with ``Retry-After`` (plan 0.7.3)."""
+    """The 31st host action in a minute is refused ``429`` with ``Retry-After`` (plan 0.7.3).
+
+    The limiter refills continuously — half a token a second for the thirty-a-minute budget —
+    so a burst of thirty requests that takes two seconds over HTTP refills a token as it runs
+    and would admit the thirty-first. Its clock is pinned here, the seam the other limit tests
+    in this suite use, so only the count decides the answer and a slow host cannot refill a
+    token mid-test.
+    """
+    monkeypatch.setattr(deps_module, "limiter", Limiter(clock=lambda: 1_000.0))
     fake_registry.register(database.host_id)
 
     for _ in range(30):

@@ -27,7 +27,10 @@ notification_deliveries   30 days                a NULL ``sent_at`` is only a ro
 notification_state        30 days                a NULL ``last_sent_at`` ages out with its
                                                  instance; a dedup row older than 30 days
                                                  being dropped is the stated trade-off
-services_health_events    30 days                operational history
+services_health_events    30 days                the newest event of every service is
+                                                 kept at any age: it carries the service's
+                                                 current status, which is read from that
+                                                 row alone; older transitions age out
 job_runs                  30 days                this worker's own progress rows
 host_actions              180 days               audit trail
 deployments               180 days               except the latest successful deployment
@@ -178,8 +181,10 @@ class RetentionWindow:
     ``predicate`` is a parameter-free SQL condition that narrows which rows the window
     may delete — ``state = 'resolved'`` for ``alert_instances`` — because an open row is
     live state rather than history. ``delegate`` names another module that owns the
-    table's retention, and ``keep_latest_successful_deployment`` carries the one
-    ``deployments`` exception.
+    table's retention, ``keep_latest_successful_deployment`` carries the one
+    ``deployments`` exception (the rollback target) and
+    ``keep_latest_service_health_event`` the one ``services_health_events`` exception
+    (the newest event of every service, which carries its current status).
 
     Every identifier this record carries (``table``, ``timestamp_column``, ``predicate``)
     is a constant written in this module, never input, and ``__post_init__`` checks them
@@ -193,6 +198,7 @@ class RetentionWindow:
     days: int | None
     predicate: str = ""
     keep_latest_successful_deployment: bool = False
+    keep_latest_service_health_event: bool = False
     delegate: str | None = None
 
     def __post_init__(self) -> None:
@@ -284,11 +290,17 @@ RETENTION_WINDOWS: Final[tuple[RetentionWindow, ...]] = (
         timestamp_column="last_sent_at",
         days=30,
     ),
+    # Health history is a transition log: discovery appends a row only when a service's
+    # status changes (app.services.discovery.apply_inventory), and the current status is
+    # read from the newest row alone (list_services). That row is live state — like the
+    # resolved-only alert_instances and closed-only host_status_events rows above — so it
+    # survives at any age; older transitions still age out at 30 days (plan 0.4.4).
     RetentionWindow(
         table="services_health_events",
         model=ServiceHealthEvent,
         timestamp_column="created_at",
         days=30,
+        keep_latest_service_health_event=True,
     ),
     # This worker's own progress rows; they are aged out by the run that writes them.
     RetentionWindow(
@@ -455,6 +467,41 @@ def _rollback_target_condition(table: sa.Table) -> sa.ColumnElement[bool]:
     return table.c.id.not_in(latest_success)
 
 
+def _newest_service_event_condition(table: sa.Table) -> sa.ColumnElement[bool]:
+    """Return the condition that keeps the newest health event of every service.
+
+    Plan 0.4.4 gives ``services_health_events`` a 30-day window, but the table is a
+    transition log rather than a sample log:
+    :func:`app.services.discovery.apply_inventory` appends a row only when a service's
+    status changes, and :func:`app.services.discovery.list_services` answers ``status``
+    from the newest row alone (plan 0.7.2, 0.7.3). A service that stays healthy for
+    longer than the window would otherwise lose its only surviving ``ok`` row: the read
+    model would answer ``unknown`` until the next report saw ``unknown`` differ from
+    ``ok`` and appended a transition the host never made, publishing a
+    ``service.health`` envelope for it.
+
+    This subquery mirrors that read exactly — :func:`app.services.discovery._latest_events`
+    groups per ``service_id`` and orders ``created_at DESC, id DESC``, so the row that
+    carries the current status before a run is the row that still carries it after one.
+    It is keyed on ``id`` rather than on ``service_id``: the condition excludes the newest
+    row itself and leaves every older transition of the same service to age out at 30
+    days.
+
+    The subquery deliberately ignores the cutoff: it answers "which rows must survive",
+    not "which rows are old".
+    """
+    newest_event = (
+        sa.select(table.c.id)
+        .ext(postgresql.distinct_on(table.c.service_id))
+        .order_by(
+            table.c.service_id,
+            table.c.created_at.desc(),
+            table.c.id.desc(),
+        )
+    )
+    return table.c.id.not_in(newest_event)
+
+
 def _batch_delete_statement(window: RetentionWindow, cutoff: datetime) -> sa.Delete:
     """Build the one bounded ``DELETE`` statement that prunes ``window`` once.
 
@@ -483,6 +530,8 @@ def _batch_delete_statement(window: RetentionWindow, cutoff: datetime) -> sa.Del
         conditions.append(cast("sa.ColumnElement[bool]", sa.text(window.predicate)))
     if window.keep_latest_successful_deployment:
         conditions.append(_rollback_target_condition(table))
+    if window.keep_latest_service_health_event:
+        conditions.append(_newest_service_event_condition(table))
     subquery = sa.select(*key_columns).where(*conditions).limit(BATCH_SIZE)
     # A single-column key is addressed bare (`id IN (SELECT id ...)`); a composite key
     # needs the row-value form (`(instance_id, channel) IN (SELECT instance_id, channel ...)`).

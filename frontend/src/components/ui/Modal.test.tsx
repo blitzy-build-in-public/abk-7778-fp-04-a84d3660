@@ -18,8 +18,23 @@
  *
  * The dialog portals into `document.body`, outside the render container, so
  * every query goes through Testing Library's `screen` — a container-scoped
- * query would never find it. The scrim carries no test id, so it is located by
- * the one marker the component documents on it: `aria-hidden="true"`.
+ * query would never find it. The dialog role sits on the panel, not on the
+ * full-viewport overlay that centres it, so `getByRole('dialog')` resolves the
+ * panel, the overlay is its parent and the scrim — which carries no test id —
+ * is located inside the overlay by the one marker the component documents on
+ * it: `aria-hidden="true"`. While a dialog is open every other direct child of
+ * `document.body` is `inert` and `aria-hidden="true"`, so the assertions about
+ * the page behind the scrim read the render container itself: a role query
+ * would not see a hidden subtree at all.
+ *
+ * The cases below also pin what that scaffolding guarantees: the panel is the
+ * dialog element, the background is hidden and unclickable while the dialog is
+ * open and put back exactly as it was when it closes, the body cannot scroll
+ * behind the scrim, focus is claimed with `preventScroll` and the panel's own
+ * scroll offset reset so its title and the first field's label stay in view,
+ * and a dialog stacked on another one hides the outer dialog's overlay and
+ * hands it back — with Escape still belonging to the dialog on top — when it
+ * closes.
  *
  * Determinism (AAP 0.14.2): each case creates its own spies and its own harness
  * state, renders through `renderWithProviders` so no query cache or route
@@ -35,8 +50,9 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Mock } from 'vitest';
 
 import { renderWithProviders } from '../../test/render';
-import { colors } from '../../theme';
+import { colors, spacePx } from '../../theme';
 import { Button } from './Button';
+import { Field, TextInput } from './Field';
 import { ConfirmDialog, Modal } from './Modal';
 import type { ConfirmDialogVariant } from './Modal';
 
@@ -197,17 +213,54 @@ function ThreeActionFooter(): ReactElement {
   );
 }
 
+/** The titles of the two dialogs a stacked case opens, outer first. */
+const OUTER_TITLE = 'Deploy to web-1';
+const INNER_TITLE = 'Stop api-gateway';
+
+/**
+ * A screen that opens a dialog from inside another dialog: the shape the
+ * background stack has to keep sane. While the inner dialog is open the outer
+ * dialog's overlay is hidden and inert like the rest of the page; closing the
+ * inner one hands the outer dialog back its interactivity.
+ */
+function StackedHarness(): ReactElement {
+  const [outerOpen, setOuterOpen] = useState(false);
+  const [innerOpen, setInnerOpen] = useState(false);
+
+  return (
+    <>
+      <Button onClick={() => setOuterOpen(true)}>Open outer</Button>
+      <Modal
+        open={outerOpen}
+        title={OUTER_TITLE}
+        onClose={() => setOuterOpen(false)}
+        footer={<Button onClick={() => setInnerOpen(true)}>Open inner</Button>}
+      >
+        Outer body
+      </Modal>
+      <Modal open={innerOpen} title={INNER_TITLE} onClose={() => setInnerOpen(false)}>
+        Inner body
+      </Modal>
+    </>
+  );
+}
+
 /* ============================================================================
  * Render and query helpers
  * ========================================================================== */
 
-/** Renders the `Modal` harness with a fresh `onClose` spy for one case. */
+/**
+ * Renders the `Modal` harness with a fresh `onClose` spy for one case. The
+ * container the harness renders into — a direct child of `document.body` — is
+ * returned with it, because that is the element the open dialog must hide from
+ * the rest of the page and hand back on close.
+ */
 function renderModal(
   options: Omit<ModalHarnessProps, 'onClose'> = {},
-): { readonly onClose: Mock<() => void> } {
+): { readonly onClose: Mock<() => void>; readonly container: HTMLElement } {
   const onClose = vi.fn<() => void>();
-  renderWithProviders(<ModalHarness onClose={onClose} {...options} />);
-  return { onClose };
+  const { container } = renderWithProviders(<ModalHarness onClose={onClose} {...options} />);
+  return { onClose, container };
 }
 
 /** Renders the `ConfirmDialog` harness with fresh spies for one case. */
@@ -239,29 +292,28 @@ function openFrom(openTrigger: HTMLElement): HTMLElement {
 }
 
 /**
- * The scrim: the `aria-hidden` layer the surface sits above, and the only
- * element in the dialog carrying that attribute while no action is pending.
+ * The overlay: the fixed, full-viewport direct child of `document.body` that
+ * centres the panel and carries the scrim. The dialog role is on the panel, so
+ * the overlay is that panel's parent and carries no role of its own.
+ */
+function overlayOf(dialog: HTMLElement): HTMLElement {
+  const overlay = dialog.parentElement;
+  if (overlay === null || overlay === document.body) {
+    throw new Error('Modal rendered its dialog panel outside a full-viewport overlay');
+  }
+  return overlay;
+}
+
+/**
+ * The scrim: the `aria-hidden` layer inside the overlay the panel sits above,
+ * and the only element of the overlay carrying that attribute.
  */
 function scrimOf(dialog: HTMLElement): HTMLElement {
-  const scrim = dialog.querySelector<HTMLElement>('[aria-hidden="true"]');
+  const scrim = overlayOf(dialog).querySelector<HTMLElement>('[aria-hidden="true"]');
   if (scrim === null) {
     throw new Error('Modal rendered no aria-hidden scrim layer');
   }
   return scrim;
-}
-
-/**
- * The dialog surface: the child of the dialog that carries the title heading,
- * found through that heading rather than by position or a test id the component
- * deliberately does not carry, so a case can assert the surface's own children.
- */
-function surfaceOf(dialog: HTMLElement): HTMLElement {
-  const heading = within(dialog).getByRole('heading');
-  const surface = heading.parentElement;
-  if (surface === null || surface === dialog) {
-    throw new Error('Modal rendered its title heading outside the dialog surface');
-  }
-  return surface;
 }
 
 /** The n-th button inside the dialog, in DOM order — which is its tab order. */
@@ -300,6 +352,24 @@ describe('Modal', () => {
     expect(within(dialog).getByRole('heading', { name: MODAL_TITLE })).toBeInTheDocument();
   });
 
+  it('puts the dialog role on the 576 px panel, not on the overlay that centres it', () => {
+    renderModal();
+    const dialog = openFrom(trigger());
+    const overlay = overlayOf(dialog);
+
+    expect(dialog).toHaveAttribute('role', 'dialog');
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(dialog).toHaveAttribute('tabindex', '-1');
+    expect(dialog.style.maxInlineSize).toBe(`${spacePx[8] * 9}px`);
+    // The full-viewport overlay is presentational: it carries no role, no
+    // modal flag and nothing for the tab order to land on.
+    expect(overlay).not.toHaveAttribute('role');
+    expect(overlay).not.toHaveAttribute('aria-modal');
+    expect(overlay).not.toHaveAttribute('tabindex');
+    expect(overlay.parentElement).toBe(document.body);
+    expect(scrimOf(dialog)).toHaveAttribute('aria-hidden', 'true');
+  });
+
   it('wires aria-describedby to the element named by describedBy', () => {
     renderModal({
       describedBy: DESCRIBED_BY_ID,
@@ -323,11 +393,10 @@ describe('Modal', () => {
     ({ footer }) => {
       renderModal({ footer });
       const dialog = openFrom(trigger());
-      const surface = surfaceOf(dialog);
 
-      // The heading and the body are the surface's only children: a rendered
+      // The heading and the body are the panel's only children: a rendered
       // footer row would be a third, even with nothing in it.
-      expect(Array.from(surface.children).map((child) => child.tagName)).toEqual(['H2', 'DIV']);
+      expect(Array.from(dialog.children).map((child) => child.tagName)).toEqual(['H2', 'DIV']);
     },
   );
 
@@ -349,6 +418,135 @@ describe('Modal', () => {
     await waitFor(() => {
       expect(dialog).toHaveFocus();
     });
+  });
+
+  it('marks the rest of the body inert and aria-hidden while open and restores it on close', () => {
+    const { onClose, container } = renderModal();
+    expect(container).not.toHaveAttribute('inert');
+    expect(container).not.toHaveAttribute('aria-hidden');
+
+    const dialog = openFrom(trigger());
+    const overlay = overlayOf(dialog);
+    expect(container).toHaveAttribute('inert');
+    expect(container).toHaveAttribute('aria-hidden', 'true');
+    // The overlay the dialog lives in is the one child of the body left
+    // reachable, so the dialog itself is announced and operable.
+    expect(overlay).not.toHaveAttribute('inert');
+    expect(overlay).not.toHaveAttribute('aria-hidden');
+
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    expect(container).not.toHaveAttribute('inert');
+    expect(container).not.toHaveAttribute('aria-hidden');
+    // Nothing the component touched is left behind on any child of the body.
+    const touched = Array.from(document.body.children).filter(
+      (child) => child.hasAttribute('inert') || child.getAttribute('aria-hidden') === 'true',
+    );
+    expect(touched).toEqual([]);
+  });
+
+  it('restores a background element to the attribute values it already carried', () => {
+    const { container } = renderModal();
+    container.setAttribute('aria-hidden', 'false');
+    container.setAttribute('inert', '');
+
+    const dialog = openFrom(trigger());
+    expect(container).toHaveAttribute('aria-hidden', 'true');
+    expect(container).toHaveAttribute('inert');
+
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    // Values that existed before the dialog opened come back verbatim rather
+    // than being removed along with the ones the component added.
+    expect(container).toHaveAttribute('aria-hidden', 'false');
+    expect(container).toHaveAttribute('inert');
+  });
+
+  it('locks body scroll while open and restores the earlier inline overflow on close', () => {
+    document.body.style.overflow = 'scroll';
+    try {
+      renderModal();
+      const dialog = openFrom(trigger());
+      expect(document.body.style.overflow).toBe('hidden');
+
+      fireEvent.keyDown(dialog, { key: 'Escape' });
+      expect(document.body.style.overflow).toBe('scroll');
+    } finally {
+      document.body.style.removeProperty('overflow');
+    }
+  });
+
+  it('leaves the body with no inline overflow once a dialog closes where none was set', () => {
+    renderModal();
+    const dialog = openFrom(trigger());
+    expect(document.body.style.overflow).toBe('hidden');
+
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(document.body.style.overflow).toBe('');
+  });
+
+  it('claims focus with preventScroll and opens the panel at its top', () => {
+    // Stand in for the browser scrolling the panel as the focused control comes
+    // into view: the component must ask for no scrolling and reset the panel's
+    // own offset afterwards, so the title and the field's label stay in view.
+    const focusSpy = vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(() => {
+      const panel = document.querySelector<HTMLElement>('[role="dialog"]');
+      if (panel !== null) {
+        panel.scrollTop = 96;
+      }
+    });
+
+    renderModal({
+      children: (
+        <Field label="Name">
+          <TextInput value="" onChange={() => undefined} />
+        </Field>
+      ),
+    });
+    const dialog = openFrom(trigger());
+
+    expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
+    expect(dialog.scrollTop).toBe(0);
+  });
+
+  it('stacks nested dialogs: the inner one hides the outer overlay and hands it back on close', () => {
+    const { container } = renderWithProviders(<StackedHarness />);
+    fireEvent.click(screen.getByRole('button', { name: 'Open outer' }));
+
+    const outerDialog = screen.getByRole('dialog', { name: OUTER_TITLE });
+    const outerOverlay = overlayOf(outerDialog);
+    expect(container).toHaveAttribute('inert');
+    expect(container).toHaveAttribute('aria-hidden', 'true');
+    expect(outerOverlay).not.toHaveAttribute('inert');
+
+    fireEvent.click(within(outerDialog).getByRole('button', { name: 'Open inner' }));
+    const innerDialog = screen.getByRole('dialog', { name: INNER_TITLE });
+
+    // The outer dialog sits beneath the inner one, so its overlay is part of
+    // the background the inner dialog hides.
+    expect(outerOverlay).toHaveAttribute('inert');
+    expect(outerOverlay).toHaveAttribute('aria-hidden', 'true');
+    expect(container).toHaveAttribute('inert');
+    expect(document.body.style.overflow).toBe('hidden');
+
+    // Escape belongs to the dialog on top: the outer dialog stays open.
+    fireEvent.keyDown(innerDialog, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: INNER_TITLE })).not.toBeInTheDocument();
+
+    const reopenedOuter = screen.getByRole('dialog', { name: OUTER_TITLE });
+    expect(outerOverlay).not.toHaveAttribute('inert');
+    expect(outerOverlay).not.toHaveAttribute('aria-hidden');
+    // The page behind the outer dialog stays inert while the outer dialog is
+    // still open, and its scroll stays locked.
+    expect(container).toHaveAttribute('inert');
+    expect(container).toHaveAttribute('aria-hidden', 'true');
+    expect(document.body.style.overflow).toBe('hidden');
+
+    fireEvent.keyDown(reopenedOuter, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(container).not.toHaveAttribute('inert');
+    expect(container).not.toHaveAttribute('aria-hidden');
+    expect(document.body.style.overflow).toBe('');
   });
 
   it('closes on Escape and reports the dismissal exactly once', () => {

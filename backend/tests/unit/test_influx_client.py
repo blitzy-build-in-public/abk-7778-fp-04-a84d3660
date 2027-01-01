@@ -23,10 +23,14 @@ What the suite pins, and why each pin matters:
   ``AppError(storage_unavailable, 503)`` for everything that still fails — which is what
   makes ingest answer ``503`` so the agent spools (plan 0.3.3). A 4xx other than 408 and
   429 is a permanent rejection: never retried, raised as ``validation_error``/``422`` with
-  ``retryable: False`` so ingest does not spool that report for ever (plan 0.14.1), and
-  neither the error message nor a log line carries the token (plan 0.4.7).
+  ``retryable: False`` so ingest does not spool that report for ever (plan 0.14.1). Each
+  of those errors carries a fixed operator-facing sentence — the driver's exception text
+  names the store's host, port and TLS mode, so it is redacted, logged server-side and
+  never echoed in the message or the details (plan 0.7.3) — and neither the error message
+  nor a log line carries the token (plan 0.4.7).
 * **The query path (item 9).** A chart endpoint must answer ``storage_unavailable`` rather
-  than an empty series, and reads are never retried.
+  than an empty series, reads are never retried, and the message is the same fixed
+  sentence with the redacted driver detail on the log line alone.
 * **Bootstrap (items 10-11).** ``ensure_buckets`` and ``ensure_tasks`` are idempotent,
   never raise, record a redacted reason in ``bootstrap_error`` for ``GET /system/health``
   and keep one error slot per scope so neither clears the other (plan 0.7.4), converge
@@ -1018,7 +1022,7 @@ async def test_write_retries_a_retryable_failure_once_then_raises_storage_unavai
     assert raised.value.status_code == 503
     assert raised.value.details == {"operation": "write"}
     assert raised.value.__cause__ is error
-    assert raised.value.message.startswith("time-series store unavailable while writing samples")
+    assert raised.value.message == "time-series store unavailable while writing samples"
 
 
 async def test_write_retries_once_and_succeeds_when_the_retry_is_accepted(
@@ -1053,13 +1057,13 @@ async def test_write_rejected_with_a_4xx_raises_a_non_retryable_validation_error
     assert raised.value.status_code == 422
     assert raised.value.details == {"operation": "write", "status": status, "retryable": False}
     assert raised.value.__cause__ is error
-    assert raised.value.message.startswith("time-series store rejected the samples")
+    assert raised.value.message == "time-series store rejected the samples"
 
 
 async def test_a_rejected_write_redacts_the_token_from_its_message_and_log_line(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Contract item 8 and plan 0.4.7: a 4xx detail is redacted like every other error."""
+    """Contract item 8 and plan 0.4.7: a 4xx detail is redacted and logged, never echoed."""
     error = _influx_error(400, f"bad line protocol for token {INFLUX_TOKEN}")
     store, _fakes = _store(monkeypatch, write_failures=[error, error])
 
@@ -1079,7 +1083,9 @@ async def test_a_rejected_write_redacts_the_token_from_its_message_and_log_line(
         ]
     )
     assert INFLUX_TOKEN not in reported
-    assert "bad line protocol for token ***" in raised.value.message
+    assert raised.value.message == "time-series store rejected the samples"
+    assert "bad line protocol" not in raised.value.message
+    assert "bad line protocol for token ***" in caplog.text
     assert "***" in caplog.text
 
 
@@ -1104,7 +1110,7 @@ async def test_write_keeps_storage_unavailable_for_a_fault_that_is_not_a_rejecti
 async def test_a_write_failure_without_a_message_is_reported_by_its_exception_type(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Contract item 8: an empty exception text still yields a named failure, not a blank."""
+    """Contract item 8: an empty exception text still names the failure in the log line."""
     store, _fakes = _store(monkeypatch, write_failures=[TimeoutError(), TimeoutError()])
 
     with (
@@ -1113,7 +1119,8 @@ async def test_a_write_failure_without_a_message_is_reported_by_its_exception_ty
     ):
         await store.write_samples(_points(1))
 
-    assert raised.value.message.endswith("TimeoutError")
+    assert raised.value.message == "time-series store unavailable while writing samples"
+    assert "TimeoutError" not in raised.value.message
     assert "InfluxDB write failed: TimeoutError" in caplog.text
 
 
@@ -1140,9 +1147,10 @@ async def test_neither_the_raised_message_nor_a_log_line_carries_the_token(
     )
     assert caplog.records, "the failed write was not logged"
     assert INFLUX_TOKEN not in reported
-    assert "***" in raised.value.message
-    assert "***" in caplog.text
-    assert "dial failed for token ***" in raised.value.message
+    assert raised.value.message == "time-series store unavailable while writing samples"
+    assert "dial failed" not in raised.value.message
+    assert "dial failed for token ***" in caplog.text
+    assert INFLUX_TOKEN not in caplog.text
 
 
 # --- Contract item 9: the query path ---------------------------------------------
@@ -1201,7 +1209,9 @@ async def test_query_raises_storage_unavailable_without_retrying(
     assert raised.value.status_code == 503
     assert raised.value.details == {"operation": "query"}
     assert raised.value.__cause__ is failure
-    assert raised.value.message.startswith("time-series store unavailable while querying")
+    assert raised.value.message == "time-series store unavailable while querying"
+    assert "flux error" not in raised.value.message
+    assert "flux error for token ***" in caplog.text
     assert INFLUX_TOKEN not in str(raised.value)
     assert INFLUX_TOKEN not in caplog.text
 
@@ -1227,15 +1237,20 @@ async def test_a_query_rejected_with_a_4xx_still_answers_storage_unavailable(
 
 
 async def test_a_query_failure_without_a_message_is_reported_by_its_exception_type(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Contract item 9: an empty exception text still names the failure."""
+    """Contract item 9: an empty exception text still names the failure in the log line."""
     store, _fakes = _store(monkeypatch, query_failure=RuntimeError())
 
-    with pytest.raises(AppError) as raised:
+    with (
+        caplog.at_level(logging.WARNING, logger="app.influx.client"),
+        pytest.raises(AppError) as raised,
+    ):
         await store.query(FLUX_QUERY)
 
-    assert raised.value.message.endswith("RuntimeError")
+    assert raised.value.message == "time-series store unavailable while querying"
+    assert "RuntimeError" not in raised.value.message
+    assert "InfluxDB query failed: RuntimeError" in caplog.text
 
 
 async def test_the_async_client_and_its_api_handles_are_built_once_and_reused(

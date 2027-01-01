@@ -9,7 +9,7 @@
  * stream each produces a distinct visible state (AAP 0.7.5), and the wording a
  * caller may omit still arrives as a sentence per kind.
  *
- * Three parts of that contract are invisible to the eye and are what the tests
+ * Four parts of that contract are invisible to the eye and are what the tests
  * spend most of their assertions on:
  *
  * - The role and busy state assistive technology is given: `role="alert"` for
@@ -17,9 +17,12 @@
  *   loading, and no second live region beside the role the root already
  *   carries.
  * - The palette, which comes from `theme.ts` and nowhere else (AAP 0.6.5): the
- *   marker wears the kind's accent — `colors.critical` for `error` and no other
- *   kind — while the message paragraph wears the readable text tone, which for
- *   `error` is `colors.criticalText` rather than the status fill.
+ *   message paragraph wears the kind's readable text tone — muted for `empty`
+ *   and `loading`, `colors.criticalText` for `error` rather than the status
+ *   fill. No marker is painted beside it, because a lone grey dot above the
+ *   sentence read as a stray bullet.
+ * - The structure, which is text first: nothing decorative sits above the
+ *   message, so the sentence's tone and the column's spacing carry the state.
  * - The retry action, which is the `Button` primitive rather than a bare
  *   button element, so its label, variant and native `type="button"` are the
  *   primitive's own.
@@ -54,15 +57,14 @@ interface KindCase {
   readonly kind: StateMessageKind;
   readonly role: 'alert' | 'status';
   readonly defaultMessage: string;
-  /** Accent of the marker span: `colors.critical` belongs to `error` alone. */
-  readonly accent: string;
   /** Colour of the message paragraph: the readable critical tone for `error`. */
   readonly messageColor: string;
 }
 
 /**
  * Every kind the primitive claims, so a new one cannot skip the assertions the
- * others carry. `error` is the alert and the only kind with a red accent.
+ * others carry. `error` is the alert and the only kind whose message leaves the
+ * muted tone.
  */
 const KIND_CASES: readonly KindCase[] = [
   {
@@ -70,7 +72,6 @@ const KIND_CASES: readonly KindCase[] = [
     kind: 'empty',
     role: 'status',
     defaultMessage: 'No data in this window.',
-    accent: colors.textMuted,
     messageColor: colors.textMuted,
   },
   {
@@ -78,7 +79,6 @@ const KIND_CASES: readonly KindCase[] = [
     kind: 'error',
     role: 'alert',
     defaultMessage: 'Something went wrong.',
-    accent: colors.critical,
     messageColor: colors.criticalText,
   },
   {
@@ -86,7 +86,6 @@ const KIND_CASES: readonly KindCase[] = [
     kind: 'loading',
     role: 'status',
     defaultMessage: 'Loading…',
-    accent: colors.textMuted,
     messageColor: colors.textMuted,
   },
 ];
@@ -142,15 +141,6 @@ function rootOf(container: HTMLElement): HTMLElement {
   return root;
 }
 
-/** The marker span the primitive draws beside its message. */
-function markerOf(container: HTMLElement): HTMLSpanElement {
-  const marker = container.querySelector('span[aria-hidden="true"]');
-  if (!(marker instanceof HTMLSpanElement)) {
-    throw new Error('StateMessage rendered no marker span with aria-hidden="true"');
-  }
-  return marker;
-}
-
 /** The message paragraph the primitive names the state with. */
 function paragraphOf(container: HTMLElement): HTMLParagraphElement {
   const paragraph = container.querySelector('p');
@@ -185,9 +175,9 @@ function childTagsOf(root: HTMLElement): string[] {
 
 /**
  * One declaration pushed through jsdom's own CSSOM. jsdom rewrites what React
- * writes — `flex: none` expands to `0 0 auto` and a multi-layer `box-shadow` is
- * reordered with px lengths — so an expectation expressed this way stays derived
- * from the `theme.ts` token instead of from a copy of the rewritten string.
+ * writes — a multi-layer `box-shadow` is reordered with px lengths — so an
+ * expectation expressed this way stays derived from the `theme.ts` token
+ * instead of from a copy of the rewritten string.
  */
 function storedDeclaration(
   property: string,
@@ -245,13 +235,25 @@ describe('StateMessage announcement', () => {
     expect(container.querySelector('[aria-live]')).toBeNull();
   });
 
-  it('renders only the marker and the message paragraph when given nothing else', () => {
+  it('renders only the message paragraph when given nothing else', () => {
     const container = renderStateMessage('empty');
     const root = rootOf(container);
 
-    expect(childTagsOf(root)).toEqual(['SPAN', 'P']);
-    expect(root.childElementCount).toBe(2);
+    expect(childTagsOf(root)).toEqual(['P']);
+    expect(root.childElementCount).toBe(1);
     expect(container.querySelector('button')).toBeNull();
+  });
+
+  it('draws no decorative element above the message of an empty state', () => {
+    const container = renderStateMessage('empty');
+    const root = rootOf(container);
+
+    // The lone grey dot the primitive used to draw above the sentence read as a
+    // stray bullet, so the message paragraph is the first and only content of
+    // the surface.
+    expect(root.firstElementChild?.tagName).toBe('P');
+    expect(container.querySelector('[aria-hidden]')).toBeNull();
+    expect(container.querySelectorAll('span')).toHaveLength(0);
   });
 });
 
@@ -295,13 +297,6 @@ describe('StateMessage message', () => {
 });
 
 describe('StateMessage palette and typography', () => {
-  it.each(KIND_CASES)('$name: paints the marker in the state accent', ({ kind, accent }) => {
-    const marker = markerOf(renderStateMessage(kind));
-
-    expect(marker.getAttribute('aria-hidden')).toBe('true');
-    expect(marker.style.backgroundColor).toBe(rgbOf(accent));
-  });
-
   it.each(KIND_CASES)('$name: paints the message in the kind text tone', ({
     kind,
     messageColor,
@@ -309,21 +304,6 @@ describe('StateMessage palette and typography', () => {
     const paragraph = paragraphOf(renderStateMessage(kind));
 
     expect(paragraph.style.color).toBe(rgbOf(messageColor));
-  });
-
-  it('draws the marker as a static rounded square on the space and radius scales', () => {
-    const marker = markerOf(renderStateMessage('empty'));
-
-    expect(marker.style.display).toBe('inline-block');
-    expect(marker.style.inlineSize).toBe(space[2]);
-    expect(marker.style.blockSize).toBe(space[2]);
-    expect(marker.style.borderRadius).toBe(radii.lg);
-    // `flex: none` keeps the marker from squeezing when the message is long.
-    expect(marker.style.getPropertyValue('flex')).toBe(
-      storedDeclaration('flex', (style) => {
-        style.flex = 'none';
-      }),
-    );
   });
 
   it.each(KIND_CASES)('$name: sits on the surface tokens', ({ kind }) => {
@@ -384,7 +364,7 @@ describe('StateMessage detail content', () => {
     const root = rootOf(container);
     const detail = detailOf(container);
 
-    expect(childTagsOf(root)).toEqual(['SPAN', 'P', 'DIV']);
+    expect(childTagsOf(root)).toEqual(['P', 'DIV']);
     expect(paragraphOf(container).textContent).toBe('Host unreachable');
     expect(Array.from(detail.children).map((child) => child.tagName)).toEqual(['SPAN', 'STRONG']);
     expect(detail.textContent).toBe('last report 4m agoagent offline');
@@ -397,13 +377,13 @@ describe('StateMessage detail content', () => {
     const container = renderStateMessage('empty', { children: value });
 
     expect(container.querySelectorAll('div')).toHaveLength(1);
-    expect(childTagsOf(rootOf(container))).toEqual(['SPAN', 'P']);
+    expect(childTagsOf(rootOf(container))).toEqual(['P']);
   });
 
   it('renders a numeric zero child as content rather than treating it as absent', () => {
     const container = renderStateMessage('empty', { children: 0 });
 
-    expect(childTagsOf(rootOf(container))).toEqual(['SPAN', 'P', 'DIV']);
+    expect(childTagsOf(rootOf(container))).toEqual(['P', 'DIV']);
     expect(detailOf(container).textContent).toBe('0');
   });
 });
@@ -413,9 +393,11 @@ describe('StateMessage retry action', () => {
     const container = renderStateMessage('error');
 
     expect(container.querySelector('button')).toBeNull();
-    // Only the marker is a span: nothing else stands in for a button.
-    expect(container.querySelectorAll('span')).toHaveLength(1);
-    expect(childTagsOf(rootOf(container))).toEqual(['SPAN', 'P']);
+    // Nothing decorative and no span stands in for a button: the message
+    // paragraph is the whole surface.
+    expect(container.querySelectorAll('span')).toHaveLength(0);
+    expect(container.querySelector('[aria-hidden]')).toBeNull();
+    expect(childTagsOf(rootOf(container))).toEqual(['P']);
   });
 
   it('renders the retry action as the Button primitive labelled Retry', () => {
@@ -461,7 +443,7 @@ describe('StateMessage retry action', () => {
     });
     const root = rootOf(container);
 
-    expect(childTagsOf(root)).toEqual(['SPAN', 'P', 'DIV', 'BUTTON']);
+    expect(childTagsOf(root)).toEqual(['P', 'DIV', 'BUTTON']);
     expect(retryButtonOf(container)).toBe(root.lastElementChild);
     expect(detailOf(container).textContent).toBe('retrying in 5s');
   });

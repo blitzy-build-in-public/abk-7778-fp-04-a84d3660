@@ -84,7 +84,7 @@ import type {
   MetricSeries,
   SeriesPoint,
 } from '../../api/types';
-import { FleetBar } from '../../components/charts/FleetBar';
+import { FleetBar } from '../../components/charts/DeferredCharts';
 import type { FleetBarRow, FleetBarSpec } from '../../components/charts/FleetBar';
 import { StatusBadge, hostStatusTone } from '../../components/ui/Badge';
 import type { StatusTone } from '../../components/ui/Badge';

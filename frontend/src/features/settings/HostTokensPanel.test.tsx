@@ -370,10 +370,19 @@ describe('HostTokensPanel — disabling and enabling a host', () => {
     await waitFor(() => {
       expect(fleet.stub.callsFor('PATCH', '/api/v1/hosts/:id')).toHaveLength(1);
     });
-    const ownButton = screen.getByRole('button', { name: 'Disable the host sim-host-a' });
+    // The confirm dialog is still open, so the panel behind its scrim is
+    // aria-hidden: the row controls stay asserted with `hidden` because what
+    // this case checks is their own disabled state, not the accessibility tree.
+    const ownButton = screen.getByRole('button', {
+      name: 'Disable the host sim-host-a',
+      hidden: true,
+    });
     expect(ownButton).toBeDisabled();
     expect(ownButton).toHaveAttribute('title', "Changing this host's status…");
-    const otherButton = screen.getByRole('button', { name: 'Disable the host sim-host-c' });
+    const otherButton = screen.getByRole('button', {
+      name: 'Disable the host sim-host-c',
+      hidden: true,
+    });
     expect(otherButton).toBeDisabled();
     expect(otherButton).toHaveAttribute('title', "Another host's settings are being changed.");
     expect(within(dialog).getByRole('button', { name: 'Disable host' })).toBeDisabled();

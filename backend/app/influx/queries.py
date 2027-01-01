@@ -18,6 +18,22 @@ raw bucket's 30-day retention, so the oldest hours of a long window are never
 asked of a bucket the store is already dropping, and reusing the one boundary
 :func:`choose_resolution` sets is what keeps the two from disagreeing.
 
+A rollup read returns its bucket's stored points as stored. Both rollup buckets
+are filled by the Flux tasks in ``app.influx.tasks``, which write one
+already-aggregated point per window, so re-aggregating a rollup here would
+corrupt the series rather than summarise it: Flux's ``aggregateWindow`` aligns
+its windows to the epoch grid, treats them as half-open ``[start, stop)`` and
+labels each result with the window's stop by default. A stored rollup point
+sits exactly on a grid boundary, so it would fall into the window starting at
+its own timestamp and come back stamped with that window's stop — five minutes
+later, an hour in the hourly bucket — while the request's own stop, which is
+rarely on the grid, would cut the newest window short and relabel that point to
+the stop the caller named. The rollup bucket already answers at the resolution
+the rule chose, so :func:`metric_query` ranges, filters, keeps and sorts its
+points and aggregates nothing; only the availability count
+(:func:`availability_query`) aggregates, because it counts the samples of an
+hour itself.
+
 The module is pure: it performs no I/O, opens no client, starts no query and
 touches no session. ``app.influx.client`` runs the strings built here. It
 imports ``app.settings`` inside :func:`bucket_for` only, so importing this
@@ -62,15 +78,16 @@ comes back as no series at all and the chart says so; a store that cannot be
 reached is an error, not that shape. A consumer turning records into chart
 points drops a record whose value is null or non-finite rather than emitting a
 point for it, because a point's value is a finite float and a NaN would
-serialise to JSON no browser can parse. ``createEmpty: false`` on every
-aggregate here is what stops a rollup from producing such a point in the first
-place.
+serialise to JSON no browser can parse. ``createEmpty: false`` on the
+availability count is what stops a silent hour from producing such a point in
+the first place.
 
 The unit suite in ``backend/tests/unit`` mirrors the module surface against this
 contract: the resolution boundaries at exactly six hours and exactly 30 days,
 the injected clock on every window calculation, the rendered pipelines byte for
-byte, the injection refusal on ``host_id``, and the absence of any bucket name,
-derived field name or empty-window aggregate in this file.
+byte, the injection refusal on ``host_id``, the absence of any aggregate in a
+chart read at any resolution, and the absence of any bucket name, derived field
+name or empty-window aggregate in this file.
 """
 
 from __future__ import annotations
@@ -176,15 +193,6 @@ class Resolution(StrEnum):
     one_hour = "1h"
 
 
-# The aggregateWindow period of each rollup bucket, keyed by resolution. The raw
-# bucket is absent on purpose: it already holds one point per report interval,
-# so a raw read is never windowed, and the missing entry is the switch that
-# leaves `aggregateWindow` out of the pipeline.
-_ROLLUP_EVERY: Final[dict[Resolution, str]] = {
-    Resolution.five_minutes: "5m",
-    Resolution.one_hour: "1h",
-}
-
 # The environment variable each resolution's bucket name is configured through
 # (plan 0.4.7), named in the refusal so an operator knows which one to correct.
 _BUCKET_ENV_KEYS: Final[dict[Resolution, str]] = {
@@ -271,8 +279,7 @@ def _validated_resolution(resolution: Resolution) -> Resolution:
     A ``StrEnum`` is a string, so a caller may hand this module the bare
     spelling the API echoes (``"5m"``); it compares and hashes equal to the
     member, which is why the lookup tables here answer for either. The check
-    keeps anything outside the closed set away from a bucket lookup and from an
-    ``aggregateWindow`` period.
+    keeps anything outside the closed set away from a bucket lookup.
     """
     try:
         return Resolution(resolution)
@@ -408,10 +415,13 @@ def metric_query(
     The pipeline reads ``bucket_for(resolution)``, ranges over ``start`` to
     ``stop``, and filters to the measurement and the host — plus, for cpu only,
     to the ``cpu-total`` aggregate tag, which is what keeps per-core series out
-    of a chart (plan 0.4.4 excludes them deliberately). A five-minute or hourly
-    read adds ``aggregateWindow`` with a ``mean`` over the resolution's period
-    and no empty windows; a raw read has no aggregate at all, because the raw
-    bucket already holds one point per report interval.
+    of a chart (plan 0.4.4 excludes them deliberately). No resolution carries an
+    aggregate: the raw bucket holds one point per report interval and each
+    rollup bucket holds one already-aggregated point per window, written
+    start-labelled by the tasks in ``app.influx.tasks``. Wrapping a rollup read
+    in ``aggregateWindow`` would re-window those stored points on the epoch grid
+    and relabel every one of them to the next window's stop, so the rollup
+    bucket's points are returned as stored and the resolution is the bucket.
 
     ``keep`` names ``_time``, ``_value``, ``_field``, ``host_id`` and the
     family's tag columns, because the caller groups records into series by
@@ -448,9 +458,6 @@ def metric_query(
     ]
     if family == _CPU_FAMILY:
         lines.append(f'    |> filter(fn: (r) => r.{_CPU_TAG_COLUMN} == "{_CPU_TOTAL}")')
-    every = _ROLLUP_EVERY.get(resolved)
-    if every is not None:
-        lines.append(f"    |> aggregateWindow(every: {every}, fn: mean, createEmpty: false)")
     lines.append(f"    |> keep(columns: {_flux_string_list(columns)})")
     lines.append(f'    |> sort(columns: ["{_TIME_COLUMN}"])')
     return "\n".join(lines)

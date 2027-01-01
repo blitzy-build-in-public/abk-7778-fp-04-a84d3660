@@ -1023,8 +1023,9 @@ const PLACEMENT_CASES: readonly PlacementCase[] = [
   },
   {
     // Five names at one point: the fifth would have to drop four name lines and
-    // four clearances — 73.6 px — past the 61.28 px budget, so it flips above
-    // its node instead, where nothing else is drawn.
+    // four clearances — 4 × (NAME_LINE_PX + LABEL_CLEARANCE_PX) = 83.2 px — past
+    // the LABEL_MAX_SHIFT_PX budget of 70.16 px, so it flips above its node
+    // instead, where nothing else is drawn.
     name: '(l) a fifth name in one stack runs past the shift budget and flips above',
     labels: [
       labelLayout('host-a', 'host', 'sim-host-a', 100, 100, '8080'),

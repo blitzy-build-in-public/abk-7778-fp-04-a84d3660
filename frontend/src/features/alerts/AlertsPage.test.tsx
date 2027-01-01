@@ -750,6 +750,13 @@ describe('AlertsPage: the queue rows', () => {
   });
 
   it('renders an em dash when the observed value arrives only under an undeclared name', async () => {
+    // The row renders the instance's age from the clock, and the negative
+    // assertion below it would otherwise turn on the machine's date: an age
+    // whose day count happens to spell the drifted number — `242d 0h` — reads
+    // as that number (plan 0.14.2: no wall clock, so the clock is pinned).
+    // Two hours fifteen minutes after `FIRING_INSTANCE.started_at`, the age
+    // reads `2h 15m` on every run and in every timezone.
+    vi.setSystemTime(new Date('2026-05-04T12:15:00Z'));
     // `AlertInstance.value` is the only observed-value member the API declares
     // (`backend/app/schemas/alerts.py` serialises `value` alone), so a payload
     // that leaves `value` null and carries the number under `last_value` is

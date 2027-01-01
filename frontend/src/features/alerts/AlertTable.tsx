@@ -219,17 +219,28 @@ const DEFAULT_STATE_SCOPE: AlertStateScope = {
  * so a row fills the table and the action column cannot push past its edge.
  * The Actions width is only used when the caller supplies actions; without
  * them the table has eight columns and their tables share out the remainder.
+ *
+ * The Actions share is the one width the table's own content sets a floor
+ * under: the browser's auto layout will not shrink a column below its
+ * min-content width — for Actions, the widest row control (the `sm`
+ * Acknowledge button) plus the cell's padding — and takes whatever a declared
+ * percentage falls short of from the other columns instead. So Actions is
+ * sized to hold that control with the disabled caption under it and still have
+ * slack at the narrowest container that gets the full layout
+ * (`WIDE_LAYOUT_MIN_WIDTH`), and what it takes is the surplus the other shares
+ * hold above their own floors there — Alert, Host, Observed value and Silence
+ * among them, Host only while its link stays short of its own cap.
  */
 const COLUMN_WIDTHS = {
-  alert: '20%',
-  host: '11%',
+  alert: '17%',
+  host: '10%',
   severity: '9%',
   state: '11%',
   age: '7%',
-  observed: '12%',
+  observed: '10%',
   breaches: '8%',
-  silence: '10%',
-  actions: '12%',
+  silence: '9%',
+  actions: '19%',
 } as const;
 
 /**

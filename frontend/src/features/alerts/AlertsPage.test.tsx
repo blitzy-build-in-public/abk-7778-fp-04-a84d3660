@@ -476,6 +476,9 @@ afterEach(() => {
   resetStreamForTests();
   resetAuthForTests();
   registry.uninstall();
+  // A case that pins the system clock hands the real one back here, so no case
+  // can inherit a pinned instant from another (plan 0.14.2).
+  vi.useRealTimers();
 });
 
 /** Answers the session bootstrap `RoleGate` triggers: refresh cookie then `/auth/me`. */

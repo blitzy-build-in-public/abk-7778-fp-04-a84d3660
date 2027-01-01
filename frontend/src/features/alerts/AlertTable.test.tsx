@@ -454,7 +454,8 @@ describe('AlertTable: the full layout', () => {
     ]);
 
     // The widths sum to 100 including the action column, so no column pushes
-    // the last one past the table's edge.
+    // the last one past the table's edge; the Actions share carries the widest
+    // control with its disabled caption at the narrowest wide-layout container.
     const widthOf = (name: string): string =>
       within(alertTable()).getByRole('columnheader', { name }).style.width;
     expect(
@@ -469,7 +470,7 @@ describe('AlertTable: the full layout', () => {
         'Silence',
         'Actions',
       ].map((name) => Number.parseInt(widthOf(name), 10)),
-    ).toEqual([20, 11, 9, 11, 7, 12, 8, 10, 12]);
+    ).toEqual([17, 10, 9, 11, 7, 10, 8, 9, 19]);
 
     // Each header's text sits in a span that may wrap inside the primitive's
     // nowrap header cell, without changing the header's name.

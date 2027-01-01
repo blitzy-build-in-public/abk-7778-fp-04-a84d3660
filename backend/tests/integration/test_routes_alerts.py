@@ -59,6 +59,17 @@ RECIPIENT = "ops@fleetview.local"
 # A host id in the canonical 26-character ULID shape that names no row in the test schema.
 UNKNOWN_HOST_ID = "01BX5ZZKBKACTAV9WEVGEMMVRZ"
 
+# The free-text rule messages the alert request models raise for a refused value, asserted
+# verbatim so a reworded rule fails here, and the field-less sentence the PostgreSQL driver
+# path answers instead of naming a field.
+_UNIT_TEXT_RULE = "unit must not contain control characters or unpaired surrogates"
+_TARGET_TEXT_RULE = "target must not contain control characters or unpaired surrogates"
+_REASON_TEXT_RULE = "reason must not contain control characters or unpaired surrogates"
+_UNSTORABLE_SENTENCE = "cannot be stored"
+
+# A fixed far-future instant for the silence bodies, so the case never depends on the clock.
+SILENCE_UNTIL = datetime(2099, 1, 1, tzinfo=UTC)
+
 
 @dataclass
 class _Database:
@@ -270,6 +281,20 @@ async def _state_breach_count(database: _Database) -> int:
         rows = list((await session.execute(sa.select(AlertRuleState))).scalars())
     assert len(rows) == 1, f"expected one alert_rule_state row, found {len(rows)}"
     return int(rows[0].breach_count)
+
+
+def _assert_named_field_refusal(response: httpx.Response, field: str, rule: str) -> None:
+    """Assert a 422 whose envelope names ``field`` with ``rule`` and nothing echoed.
+
+    The driver path answers the same 422 status with the fixed "the submitted value cannot
+    be stored" sentence and empty ``details``; a body that names the offending field and
+    carries its rule message is the contract these fields owe their callers.
+    """
+    assert response.status_code == 422, response.text
+    error = response.json()["error"]
+    assert error["code"] == "validation_error"
+    assert error["details"] == {"fields": {field: f"Value error, {rule}"}}
+    assert _UNSTORABLE_SENTENCE not in response.text
 
 
 # -------------------------------------------------------------------------- rule reads
@@ -564,6 +589,156 @@ async def test_renaming_a_rule_onto_another_rules_name_is_a_conflict(
 
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "conflict"
+
+
+# ---------------------------------------------- a rule saved before the text character rule
+
+
+async def _store_legacy_rule(
+    database: _Database,
+    *,
+    name: str,
+    target: str,
+    metric: str = "cpu.usage_total",
+    comparison: str = "gt",
+    threshold: float | None = 90,
+    unit: str = "%",
+) -> int:
+    """Insert one ``alert_rules`` row straight into PostgreSQL, bypassing the request schema.
+
+    This is how a rule saved before the character rule landed is held: PostgreSQL stores a C0
+    control character in the ``text`` columns and no current request may supply one. The
+    insert runs on its own session, so the shared session has never loaded the row and the
+    ``PATCH`` that follows reads the stored text from the table rather than from an identity
+    map.
+    """
+    async with database.factory() as session:
+        rule_id = await session.scalar(
+            sa.text(
+                "INSERT INTO alert_rules "
+                "(name, metric, comparison, threshold, unit, target, severity) "
+                "VALUES (:name, :metric, :comparison, :threshold, :unit, :target, 'critical') "
+                "RETURNING id"
+            ),
+            {
+                "name": name,
+                "metric": metric,
+                "comparison": comparison,
+                "threshold": threshold,
+                "unit": unit,
+                "target": target,
+            },
+        )
+        await session.commit()
+    assert rule_id is not None, "the insert returned no id"
+    return int(rule_id)
+
+
+async def _stored_rule(database: _Database, rule_id: int) -> AlertRule:
+    """Read one ``alert_rules`` row back through a fresh session, straight from the table."""
+    async with database.factory() as session:
+        row = await session.get(AlertRule, rule_id)
+    assert row is not None, f"alert rule {rule_id} is missing"
+    return row
+
+
+@pytest.mark.parametrize(
+    ("comparison", "metric", "threshold", "unit", "legacy_target"),
+    [
+        pytest.param("gt", "cpu.usage_total", 90.0, "%", "ngi\x07nx", id="metric-rule"),
+        pytest.param("absent", "process.present", None, "", "ngi\x07nx.service", id="absent-rule"),
+    ],
+)
+async def test_a_rule_stored_with_legacy_text_accepts_an_unrelated_patch(
+    client: httpx.AsyncClient,
+    database: _Database,
+    admin_headers: dict[str, str],
+    comparison: str,
+    metric: str,
+    threshold: float | None,
+    unit: str,
+    legacy_target: str,
+) -> None:
+    """A PATCH that leaves the legacy text alone answers 200 and stores it as it stands."""
+    legacy_name = "cpu-\x07above-90"
+    rule_id = await _store_legacy_rule(
+        database,
+        name=legacy_name,
+        target=legacy_target,
+        metric=metric,
+        comparison=comparison,
+        threshold=threshold,
+        unit=unit,
+    )
+
+    response = await client.request(
+        "PATCH",
+        f"/api/v1/alert-rules/{rule_id}",
+        headers=admin_headers,
+        json={"severity": "warning", "enabled": False},
+    )
+
+    assert response.status_code == 200, response.text
+    patched = response.json()["rule"]
+    assert patched["severity"] == "warning"
+    assert patched["enabled"] is False
+    assert (patched["name"], patched["target"]) == (legacy_name, legacy_target)
+
+    stored = await _stored_rule(database, rule_id)
+    assert (stored.name, stored.target) == (legacy_name, legacy_target)
+    assert (stored.severity, stored.enabled) == ("warning", False)
+
+
+async def test_a_legacy_rule_is_still_judged_by_the_cross_field_rules(
+    client: httpx.AsyncClient,
+    database: _Database,
+    admin_headers: dict[str, str],
+) -> None:
+    """The stored legacy text does not excuse a patch that leaves the rule invalid."""
+    rule_id = await _store_legacy_rule(database, name="cpu-\x07above-90", target="ngi\x07nx")
+
+    response = await client.request(
+        "PATCH",
+        f"/api/v1/alert-rules/{rule_id}",
+        headers=admin_headers,
+        json={"channels": ["email"]},
+    )
+
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert set(error) == {"code", "message", "details"}
+    assert error["code"] == "validation_error"
+    assert set(error["details"]["fields"]) == {"body"}
+    assert "channel_config.recipients" in error["details"]["fields"]["body"]
+    stored = await _stored_rule(database, rule_id)
+    assert stored.channels == []
+    assert (stored.name, stored.target) == ("cpu-\x07above-90", "ngi\x07nx")
+
+
+async def test_a_patch_supplying_a_control_character_still_names_the_field(
+    client: httpx.AsyncClient,
+    database: _Database,
+    admin_headers: dict[str, str],
+) -> None:
+    """A legacy row stays editable, but the patch's own control character is still refused."""
+    rule_id = await _store_legacy_rule(database, name="cpu-\x07above-90", target="ngi\x07nx")
+
+    for field, value in (("name", "cpu-\x07above-95"), ("target", "ngi\x07nx.service")):
+        response = await client.request(
+            "PATCH",
+            f"/api/v1/alert-rules/{rule_id}",
+            headers=admin_headers,
+            json={field: value},
+        )
+
+        assert response.status_code == 422, response.text
+        error = response.json()["error"]
+        assert set(error) == {"code", "message", "details"}
+        assert error["code"] == "validation_error"
+        assert set(error["details"]["fields"]) == {field}
+
+    stored = await _stored_rule(database, rule_id)
+    assert (stored.name, stored.target) == ("cpu-\x07above-90", "ngi\x07nx")
 
 
 # ---------------------------------------------------------------------------- overrides
@@ -1254,6 +1429,73 @@ async def test_silence_refuses_a_past_until_and_a_blank_reason(
     )
     assert blank.status_code == 422
     assert "reason" in blank.json()["error"]["details"]["fields"]
+
+
+async def test_alert_free_text_fields_refuse_control_characters_naming_the_field(
+    client: httpx.AsyncClient,
+    database: _Database,
+    admin_headers: dict[str, str],
+    operator_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+) -> None:
+    """A NUL byte or another C0 control in alert free text is refused at the field.
+
+    Before the character rules, a NUL in a rule's ``unit``, an override's ``target`` or a
+    silence ``reason`` reached the PostgreSQL driver and answered the field-less "the
+    submitted value cannot be stored" envelope, and any other C0 control (BEL here) was
+    accepted and stored verbatim. Each body now names the offending field and nothing is
+    written.
+    """
+    rule = await _create_rule(client, admin_headers, channels=[])
+    await _evaluate(database, _report(usage_idle=5.0))
+    await _evaluate(database, _report(usage_idle=5.0, sequence=1))
+    listed = await client.request("GET", "/api/v1/alerts", headers=viewer_headers)
+    alert_id = listed.json()[0]["instance"]["id"]
+
+    for unit, target, reason in (
+        ("%\x00", "redis\x00server", "maint\x00window"),
+        ("%%\x07", "redis\x07server", "maint\x07bell"),
+    ):
+        created = await client.request(
+            "POST",
+            "/api/v1/alert-rules",
+            headers=admin_headers,
+            json=_rule_payload(name="bad-unit", unit=unit),
+        )
+        _assert_named_field_refusal(created, "unit", _UNIT_TEXT_RULE)
+
+        patched = await client.request(
+            "PATCH",
+            f"/api/v1/alert-rules/{rule['id']}",
+            headers=admin_headers,
+            json={"unit": unit},
+        )
+        _assert_named_field_refusal(patched, "unit", _UNIT_TEXT_RULE)
+
+        override = await client.request(
+            "PUT",
+            f"/api/v1/alert-rules/{rule['id']}/overrides/{database.host_id}",
+            headers=admin_headers,
+            json={"target": target},
+        )
+        _assert_named_field_refusal(override, "target", _TARGET_TEXT_RULE)
+
+        silenced = await client.request(
+            "POST",
+            f"/api/v1/alerts/{alert_id}/silence",
+            headers=operator_headers,
+            json={"until": SILENCE_UNTIL.isoformat(), "reason": reason},
+        )
+        _assert_named_field_refusal(silenced, "reason", _REASON_TEXT_RULE)
+
+    rules = await client.request("GET", "/api/v1/alert-rules", headers=admin_headers)
+    assert rules.json() == [{"rule": rule, "overrides": []}]
+    assert rules.json()[0]["rule"]["unit"] == "%"
+
+    alerts = await client.request("GET", "/api/v1/alerts", headers=viewer_headers)
+    instance = alerts.json()[0]["instance"]
+    assert instance["silenced_until"] is None
+    assert instance["silence_reason"] is None
 
 
 async def test_resolve_closes_the_instance_and_later_actions_conflict(

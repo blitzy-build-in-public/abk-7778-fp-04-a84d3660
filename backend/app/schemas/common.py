@@ -370,18 +370,23 @@ def validated_host_id(value: str) -> str:
         ) from error
 
 
-# Characters a stored string may not carry: the C0 controls (``\x00``-``\x1f``), DEL
-# (``\x7f``) and the surrogate code points (``\ud800``-``\udfff``). PostgreSQL refuses
-# a NUL byte in a UTF-8 text value outright — the driver fails the statement with
-# ``invalid byte sequence for encoding "UTF8": 0x00`` — and a lone surrogate is not a
-# Unicode scalar value at all, so no ``text`` column can hold it either: a value
-# carrying either one reaches the driver and comes back as an unhandled ``500``
-# instead of being refused at the boundary as the caller's own ``422``. The remaining
-# members of the class are never legitimate data in the fields that gate on this
-# rule: the value is stored verbatim and rendered back to the dashboard, where a
-# newline or an escape sequence rewrites what whoever reads it next sees. A plain
-# space (``0x20``), ordinary unicode and astral characters such as emoji pass.
-_FORBIDDEN_TEXT_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
+# Characters a stored string may not carry: NUL (``\x00``), the C0 controls other than
+# TAB (``\x09``) and ESC (``\x1b``), DEL (``\x7f``) and the surrogate code points
+# (``\ud800``-``\udfff``). PostgreSQL refuses a NUL byte in a UTF-8 text value outright
+# — the driver fails the statement with ``invalid byte sequence for encoding "UTF8":
+# 0x00`` — and a lone surrogate is not a Unicode scalar value at all, so no ``text``
+# column can hold it either: a value carrying either one reaches the driver and comes
+# back as an unhandled ``500`` instead of being refused at the boundary as the caller's
+# own ``422``. The remaining members of the class stay refused because the value is
+# stored verbatim and rendered back to the dashboard: a newline or a carriage return
+# rewrites what whoever reads it next sees, and DEL plus the other C0 controls are not
+# text any of the fields that gate on this rule carries. TAB and ESC pass: a
+# tab-separated log line and an ANSI colour escape are ordinary log content, which
+# PostgreSQL stores whole and the dashboard's log view renders as text. A plain space
+# (``0x20``), ordinary unicode and astral characters such as emoji pass.
+_FORBIDDEN_TEXT_RE: Final[re.Pattern[str]] = re.compile(
+    r"[\x00-\x08\x0a-\x1a\x1c-\x1f\x7f\ud800-\udfff]"
+)
 
 
 def validated_text(value: str, rule: str) -> str:

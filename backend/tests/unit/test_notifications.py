@@ -2467,6 +2467,48 @@ async def test_stop_fails_every_still_queued_row_with_shutdown(wire: Any) -> Non
     assert [row.status for row in wiring.session.rows] == [DeliveryStatus.failed] * 3
 
 
+async def test_a_cancelled_stop_finishes_the_queued_row_write_before_it_propagates(
+    wire: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shutdown step may be cancelled; the queued-row write in flight is not abandoned.
+
+    The lifespan cancels the shutdown step that calls :func:`stop` once its share of the
+    deadline is spent, and a commit interrupted there leaves the session's transaction stuck
+    in progress. The write therefore runs to completion, and only then does the cancellation
+    propagate.
+    """
+    wiring = wire()
+    await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_execute = wiring.session.execute
+
+    async def slow_execute(statement: Any) -> Any:
+        entered.set()
+        await release.wait()
+        return await original_execute(statement)
+
+    monkeypatch.setattr(wiring.session, "execute", slow_execute)
+
+    stopping = asyncio.ensure_future(notifications.stop())
+    await asyncio.wait_for(entered.wait(), timeout=5.0)
+    stopping.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+
+    assert [row.status for row in wiring.session.rows] == [DeliveryStatus.failed]
+    assert {row.error for row in wiring.session.rows} == {"shutdown"}
+
+
 async def test_stop_releases_the_claims_of_the_queued_jobs_it_drains(wire: Any) -> None:
     """Shutdown fails the queued rows, so nothing is in flight for them any more."""
     wiring = wire()

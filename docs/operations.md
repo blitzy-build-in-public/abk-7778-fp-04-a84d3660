@@ -616,6 +616,10 @@ a fault.
 - `systemd_unavailable`: the target is `service_kind=systemd` but the host has no systemd
   (a container, or a non-systemd host). Configure the target as `compose`, as the
   simulated hosts are.
+- `repo_path_unavailable`: the target's `repo_path` is not a directory on this host — the
+  checkout is missing, its filesystem is not mounted, the path names a file, or a symlink on
+  it leads nowhere. The run refused before any git work, so the checkout was left as it was;
+  create the checkout, mount it, or correct the target's `repo_path`.
 - A git step or the service restart failed: the failure is in the streamed output and the
   deployment is recorded `failed`; the pre-deploy commit is retained as the rollback
   target.

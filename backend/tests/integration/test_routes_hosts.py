@@ -82,6 +82,7 @@ from app.db.models import (
     Host,
     HostAction,
     HostLabel,
+    HostToken,
     LogSource,
     ServiceCheck,
 )
@@ -1375,6 +1376,83 @@ async def test_deleting_a_host_forgets_the_detections_discovery_remembered(
     assert deleted.status_code == 204
     assert await discovery.list_services(database.session, host_id=database.host_id) == []
     assert database.host_id not in discovery._detections_by_host
+
+
+# ------------------------------------------------ host delete: two overlapping requests
+#
+# An administrator who presses Delete twice, or two administrators who delete the same
+# host at once, send two deletes that overlap. ``delete_host`` claims the host row
+# ``FOR UPDATE`` before it reads or writes anything, so the second request waits for the
+# first one's commit, finds no row left and answers the same ``404 not_found`` a
+# sequential duplicate delete answers. Without the claim both requests read the host, both
+# stage a revocation on the host's one ``host_tokens`` row, and the loser's autoflush
+# raises StaleDataError once the winner's cascade has removed that row — an HTTP 500
+# ``internal_error`` for a doubled admin action (plan 0.7.3, 0.14.1).
+
+
+async def test_two_concurrent_deletes_of_one_host_answer_one_204_and_one_404(
+    client: httpx.AsyncClient,
+    app_instance: FastAPI,
+    database: _Database,
+    admin_headers: dict[str, str],
+) -> None:
+    """The loser of two overlapping host deletes answers 404, never a 500."""
+    created = await client.request(
+        "POST",
+        "/api/v1/hosts",
+        json={"name": "race-host", "labels": {}},
+        headers=admin_headers,
+    )
+    assert created.status_code == 201, created.text
+    host_id = created.json()["host"]["id"]
+
+    # One session per request: the shared application hands every request the test's single
+    # session, which would put both deletes on one connection and one transaction and so
+    # serialize them before either could race the other.
+    factory = async_sessionmaker(bind=database.engine, expire_on_commit=False)
+
+    async def _per_request_session() -> AsyncIterator[AsyncSession]:
+        """Yield one session per request, rolled back on any exception as ``get_session``."""
+        async with factory() as session:
+            try:
+                yield session
+            except BaseException:
+                await session.rollback()
+                raise
+
+    app_instance.dependency_overrides[get_session] = _per_request_session
+    transport = httpx.ASGITransport(app=app_instance)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
+        first, second = await asyncio.gather(
+            http_client.delete(f"/api/v1/hosts/{host_id}", headers=admin_headers),
+            http_client.delete(f"/api/v1/hosts/{host_id}", headers=admin_headers),
+        )
+
+    statuses = sorted([first.status_code, second.status_code])
+    assert statuses == [204, 404], (
+        f"expected one delete and one not_found, got {statuses}: "
+        f"{[response.text for response in (first, second)]}"
+    )
+    winner, loser = (first, second) if first.status_code == 204 else (second, first)
+    assert winner.content == b""
+    error = loser.json()["error"]
+    assert error["code"] == "not_found"
+    assert error["message"] == "host not found"
+    assert error["details"] == {"host_id": host_id}
+
+    # The winner's delete committed the cascade: no host row and no token row remain.
+    assert (
+        await database.session.scalar(
+            sa.select(sa.func.count()).select_from(Host).where(Host.id == host_id)
+        )
+        == 0
+    )
+    assert (
+        await database.session.scalar(
+            sa.select(sa.func.count()).select_from(HostToken).where(HostToken.host_id == host_id)
+        )
+        == 0
+    )
 
 
 # ------------------------------------------------------------------- store outage

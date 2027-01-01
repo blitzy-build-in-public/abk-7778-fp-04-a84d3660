@@ -8,10 +8,11 @@ the dump. The strictness is kept where it decides behaviour — ``schema_version
 the field names, bounds, defaults and literal vocabularies asserted here are the payload
 shape of plan 0.4.2. The models are validated directly: ingest runs these same pydantic
 models through ``model_validate`` and serialises through the JSON dump exercised here. A
-log line's ``message`` is additionally held to the characters ``log_entries.message`` can
-hold — no control character and no unpaired surrogate — so the boundary answers ``422
-message`` instead of failing the insert; a report's ``agent_version`` is held the same way,
-because ingest writes it verbatim into ``hosts.agent_version``.
+log line's ``message`` is held to the characters a stored line may carry — no NUL, no DEL
+and no unpaired surrogate, since a line is data stored as the file carries it and a tab or
+an ANSI escape is ordinary log content — so the boundary answers ``422 message`` instead of
+failing the insert; a report's ``agent_version`` is a single-line value and is held to
+printable text, because ingest writes it verbatim into ``hosts.agent_version``.
 """
 
 from __future__ import annotations
@@ -58,7 +59,7 @@ MEM_BYTE_FIELDS = ("used_bytes", "available_bytes", "total_bytes", "cached_bytes
 
 # The rule text `AgentLogLine.message` raises, asserted verbatim: a reworded rule is a
 # contract change and must fail here rather than pass silently.
-_MESSAGE_TEXT_RULE = "message must not contain control characters or unpaired surrogates"
+_MESSAGE_TEXT_RULE = "message must not contain NUL, DEL or unpaired surrogates"
 
 # The rule text `AgentReport.agent_version` raises, asserted verbatim for the same reason.
 _AGENT_VERSION_TEXT_RULE = (
@@ -1599,19 +1600,17 @@ def test_agent_log_line_normalises_its_timestamp_to_utc() -> None:
     "message",
     [
         pytest.param("qa-nul\x00line", id="nul-byte"),
-        pytest.param("bell\x07", id="bell"),
-        pytest.param("two\nlines", id="newline"),
-        pytest.param("esc\x1b[31mred", id="escape"),
         pytest.param("del\x7f", id="del"),
     ],
 )
-def test_agent_log_line_refuses_a_message_carrying_a_control_character(message: str) -> None:
-    """A shipped log line is one line of the UTF-8 text ``log_entries.message`` holds.
+def test_agent_log_line_refuses_a_message_carrying_a_nul_or_del(message: str) -> None:
+    """A shipped log line is data stored verbatim, so only NUL and DEL are refused here.
 
     PostgreSQL refuses a NUL byte outright, so a line carrying one reached the driver
-    and failed the ``INSERT`` as an unhandled ``500`` (QA-O002-F04-BACKEND-SCHEMA-CHARS).
-    The boundary refuses it instead, at the ``message`` member the body named, and
-    never echoes the refused line in the rule text.
+    and failed the ``INSERT`` as an unhandled ``500`` (QA-O002-F04-BACKEND-SCHEMA-CHARS);
+    DEL is the other byte the stored-line contract excludes. The boundary refuses either
+    at the ``message`` member the body named, and never echoes the refused line in the
+    rule text.
     """
     with pytest.raises(ValidationError) as excinfo:
         AgentLogLine.model_validate({"ts": COLLECTED_AT, "message": message})
@@ -1643,10 +1642,23 @@ def test_agent_log_line_refuses_a_lone_surrogate_in_its_message() -> None:
         pytest.param("  leading and trailing  ", id="spaces"),
         pytest.param("café — naïve", id="accented-unicode"),
         pytest.param("deployed 🚀 to web-1", id="astral-emoji"),
+        pytest.param("bell\x07", id="bell"),
+        pytest.param("two\nlines", id="newline"),
+        pytest.param("esc\x1b[31mred", id="escape"),
+        pytest.param(
+            "2026-05-04T10:15:30Z INFO app qa-batch\tfield2\tfield3",
+            id="tab-separated-line",
+        ),
+        pytest.param(
+            "2026-05-04T10:15:30Z INFO app qa-esc \x1b[31mred\x1b[0m",
+            id="ansi-coloured-line",
+        ),
     ],
 )
-def test_agent_log_line_accepts_printable_message_text(message: str) -> None:
-    """The character rule refuses controls only: a space, any script and an emoji pass."""
+def test_agent_log_line_accepts_log_message_text(message: str) -> None:
+    """Only NUL and DEL are refused: ordinary log content passes verbatim — a tab, a
+    BEL, a newline, an ANSI escape, a space, any script and an emoji.
+    """
     line = AgentLogLine.model_validate({"ts": COLLECTED_AT, "message": message})
 
     assert line.message == message

@@ -111,7 +111,7 @@ from app.schemas.alerts import (
     AlertWithContext,
     ChannelConfig,
 )
-from app.schemas.common import AppError, ErrorCode, validated_host_id
+from app.schemas.common import AppError, ErrorCode, validated_host_id, validated_text
 from app.schemas.hosts import HostRead
 from app.services import notifications, realtime
 
@@ -264,6 +264,19 @@ _REASON_TOO_LONG_MESSAGE: Final[str] = (
     f"reason must be at most {SILENCE_REASON_MAX_LENGTH} characters"
 )
 _BLANK_TARGET_MESSAGE: Final[str] = "alert rule skipped: process.present rule has a blank target"
+# The rule text this module hands ``validated_text`` when it probes a *stored* alert rule
+# string. The probe only asks whether the character rule refuses the value and throws the
+# message away — no refusal of a stored value reaches a client — so this wording names the
+# column rather than a request field, which is what ``validated_text`` asks its rule text
+# to do.
+_STORED_TEXT_PROBE_RULE: Final[str] = (
+    "a stored alert rule text may not contain control characters or unpaired surrogates"
+)
+# What a stored rule string the character rule refuses is replaced with while the merged
+# rule is judged: one ordinary character satisfies every character and length rule a create
+# body enforces while keeping the value non-blank, which is the only property the cross-field
+# checks read off a text member.
+_STORED_TEXT_STAND_IN: Final[str] = "x"
 
 # Host ids whose evaluation is in flight in this process. AAP 0.4.6: an
 # evaluation that arrives while the previous one for the same host is still
@@ -1916,7 +1929,36 @@ def _field_messages(error: ValidationError) -> dict[str, str]:
     return fields
 
 
-def _validate_merged_rule(merged: dict[str, object]) -> None:
+def _stored_text_stand_in(value: object) -> object:
+    """Return what the merged-rule validation should judge in place of one stored member.
+
+    The merged rule is judged by the checks a create body enforces, and those include the
+    character rule :func:`app.schemas.common.validated_text` applies to a rule's text. A row
+    written before that rule landed can hold a C0 control character or a DEL: PostgreSQL
+    stores either in a ``text`` column, it was accepted verbatim, and no request may supply
+    it now. It must not block an unrelated edit either — a patch that
+    leaves the stored text alone says nothing about it, and rewriting the operator's stored
+    text behind their back would be a silent edit — so the stored value is judged for the
+    cross-field rules of plan 0.7.2 but never for the characters it already carries.
+
+    A non-string member is passed through, as is a string the character rule accepts; only a
+    refused string is replaced, by a stand-in that keeps the one property those cross-field
+    checks read — blankness, because an ``absent`` rule with a blank target is refused. A
+    stored value that is blank once stripped becomes ``''`` and is refused exactly as a
+    blank one is; any other becomes :data:`_STORED_TEXT_STAND_IN`. The substitution is
+    written for every member rather than for ``name`` and ``target`` by name, so a rule
+    field that gains a character rule later is covered by this same path.
+    """
+    if not isinstance(value, str):
+        return value
+    try:
+        return validated_text(value, _STORED_TEXT_PROBE_RULE)
+    except ValueError:
+        # The stored text is what it is; only its blankness is re-judged here.
+        return "" if not value.strip() else _STORED_TEXT_STAND_IN
+
+
+def _validate_merged_rule(merged: dict[str, object], supplied: frozenset[str]) -> None:
     """Validate the stored rule overlaid with a patch, as a whole create body.
 
     A patch that is legal alone can be illegal on the stored rule — setting
@@ -1924,9 +1966,18 @@ def _validate_merged_rule(merged: dict[str, object]) -> None:
     recipients of a rule that still uses email — so the merged rule is judged by
     the same checks a create body is (plan 0.7.2). A failure is a 422 with one
     message per field.
+
+    ``supplied`` names the members the patch itself carried; every other member is the
+    stored row's own value and passes through :func:`_stored_text_stand_in`, so a stored
+    text the character rule would refuse today cannot block an edit that leaves it alone,
+    while a value the patch supplied is judged exactly as the request sent it.
     """
+    judged = {
+        field: value if field in supplied else _stored_text_stand_in(value)
+        for field, value in merged.items()
+    }
     try:
-        AlertRuleCreate.model_validate(merged)
+        AlertRuleCreate.model_validate(judged)
     except ValidationError as error:
         raise AppError(
             ErrorCode.validation_error,
@@ -2009,8 +2060,11 @@ async def update_rule(
     are written — an explicit ``null`` clears ``threshold`` or ``channel_config``, whose
     columns are nullable, and an omitted member leaves its column alone. The merged rule
     is validated before anything is written, so a rejected patch stores nothing, and a
-    name another rule holds is a 409. Flushes and **does not commit**: the route owns the
-    transaction.
+    name another rule holds is a 409. A stored member the patch leaves alone is judged for
+    the cross-field rules a create enforces but not for the characters it already carries,
+    so a rule saved before the text rule landed still accepts an unrelated edit and keeps
+    its stored text as it stands (see :func:`_validate_merged_rule`). Flushes and **does
+    not commit**: the route owns the transaction.
     """
     rule = await _load_rule(session, rule_id)
     if str(rule.metric) == HOST_DOWN_METRIC:
@@ -2031,7 +2085,7 @@ async def update_rule(
         "enabled": bool(rule.enabled),
     }
     merged.update(supplied)
-    _validate_merged_rule(merged)
+    _validate_merged_rule(merged, frozenset(supplied))
     if "name" in payload.model_fields_set:
         await _claim_name(session, str(payload.name), exclude_id=rule_id)
     for field in payload.model_fields_set:

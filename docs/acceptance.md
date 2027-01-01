@@ -85,7 +85,11 @@ $ make verify
    `.env.example` before the first `make up` — so a stack whose published ports were moved is
    probed on the ports it published, and each can also be given on the command line as
    `make verify DASHBOARD_URL=http://host:8000`.
-3. **Runs the suite.** `pytest tests/e2e -m e2e` from the repository root.
+3. **Runs the suite.** `pytest tests/e2e -m e2e` from the repository root. The suite's
+   `tests/e2e/pytest.ini` puts `-raP` in its `addopts` — the `P` character of pytest's `-r`
+   option — so pytest prints a `PASSES` section carrying each passing test's captured stdout,
+   the `MEASURE ...` lines the timing claims print, and a reviewer reads the measured figures
+   from the run's own output.
 
 Override the bound with `make verify STACK_WAIT=180`. Each of the two bounded waits gets its own
 `STACK_WAIT` budget, so the worst case before pytest starts is twice that.
@@ -350,7 +354,10 @@ not from a literal.
 
 Every claim about timing is a measured distribution with a stated bound, and the measured values
 are printed into the test output as well as asserted, so a reviewer reads the number instead of
-trusting a passing assertion. `support.print_measurement` prints one line per claim:
+trusting a passing assertion. Those lines appear in the output of `make verify` itself, in
+pytest's `PASSES` section, because `tests/e2e/pytest.ini` puts the `P` character of pytest's
+`-r` option in its `addopts` (`-raP`), so the captured stdout of passing tests is reproduced
+there. `support.print_measurement` prints one line per claim:
 
 ```
 MEASURE <label>: n=<count> mean=<duration> p95=<duration> min=<duration> max=<duration> bound=<bound>

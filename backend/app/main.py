@@ -1098,6 +1098,15 @@ async def _run_shutdown_step(
     whether or not the step finished: a close that hangs is cancelled and logged
     instead of holding the process open, and the steps after it still run. A step
     that raises is logged and does not stop the ones after it either.
+
+    A step cancelled at its budget is waited for until it has finished unwinding, and
+    only then does the next step start (:func:`_settle_cancelled_step`): a cancellation
+    can arrive while the step is inside a database write, and a commit abandoned
+    half-way leaves the session behind it stuck in progress and the write neither done
+    nor undone. A step that honours cancellation unwinds at once, so this wait costs
+    nothing in the ordinary case; it is one more step's share of what is left of the
+    deadline, so a step that ignores cancellation cannot starve the steps that follow,
+    and the deadline still caps the whole shutdown.
     """
     remaining = deadline - time.monotonic()
     budget = min(remaining, SHUTDOWN_STEP_SECONDS)
@@ -1109,16 +1118,48 @@ async def _run_shutdown_step(
     if not done:
         task.cancel()
         logger.warning("Shutdown step %s did not finish within its share of the budget", label)
+        await _settle_cancelled_step(label, task, deadline)
         return
     if task.cancelled():
         return
-    try:
-        error = task.exception()
-    except asyncio.CancelledError:
-        return
+    error = task.exception()
     if error is not None:
         logger.warning(
             "Shutdown step %s failed: %s: %s", label, type(error).__name__, redact(str(error))
+        )
+
+
+async def _settle_cancelled_step(label: str, task: asyncio.Task[object], deadline: float) -> None:
+    """Wait, inside the deadline, for a cancelled shutdown step to finish unwinding.
+
+    ``cancel()`` only requests that the step stop, so the task is still running when
+    :func:`_run_shutdown_step` is handed back control: a step suspended in a commit has
+    that commit cancelled and unwound over the next turns of the event loop, and the
+    resource it was releasing is not released until it finishes. Waiting here is what
+    keeps the guarantee the shutdown makes — that when it returns, nothing it started is
+    still holding a transaction against a store it is about to close.
+
+    The wait is at most one more step's share of what is left of the shutdown's own
+    deadline, so a step that ignores cancellation altogether still cannot hold the process
+    open past that deadline; an overrun is logged for an operator. The task's own
+    cancellation is the expected outcome and is not logged, while a failure that escapes
+    the cancelled step is logged exactly as for a step that fails without being cancelled.
+    """
+    settle = min(deadline - time.monotonic(), SHUTDOWN_STEP_SECONDS)
+    if settle > 0:
+        await asyncio.wait({task}, timeout=settle)
+    if not task.done():
+        logger.warning("Shutdown step %s ignored cancellation and is still running", label)
+        return
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.warning(
+            "Shutdown step %s failed while stopping: %s: %s",
+            label,
+            type(error).__name__,
+            redact(str(error)),
         )
 
 

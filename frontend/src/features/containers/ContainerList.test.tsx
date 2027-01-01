@@ -14,6 +14,14 @@
  * horizontal scroller, so this screen adds none of its own and the region's
  * focus ring is never clipped by a wrapper above it.
  *
+ * The layout's fold is pinned the same way (finding HOSTOPS-F02). The box the
+ * table is drawn in is measured with a `ResizeObserver` the case fires itself,
+ * so the seven-column table — ACTIONS header included, pinned to the scroller's
+ * trailing edge — is asserted while the box is unmeasured and at the
+ * breakpoint, and the one `Container` column is asserted at the 279 px a 375 px
+ * viewport leaves inside the card: the state badge, the labelled facts and the
+ * row's controls all present, with no cell pinned over another (AAP 0.7.5).
+ *
  * A failed read that holds no rows is pinned the same way: it is not polled
  * while the failure stands, and when the operator's Retry fetches it again
  * query-core clears the error and reports `pending` while it fetches a query
@@ -34,7 +42,7 @@
  * cache, no route entry and no handler table outlives it; the auth store the
  * row controls gate on is reset around every case, and no clock is read.
  */
-import { act, fireEvent, screen } from '@testing-library/react';
+import { act, fireEvent, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { queryKeys } from '../../api/queries';
@@ -48,7 +56,7 @@ import type {
 import { resetAuthForTests } from '../../hooks/useAuth';
 import { createFetchStub, renderWithProviders, seedSessionHint } from '../../test/render';
 import type { FetchStub, FetchStubHandlers, StubHandler, StubResponse } from '../../test/render';
-import { ContainerList } from './ContainerList';
+import { CONTAINER_LIST_COMPACT_BREAKPOINT_PX, ContainerList } from './ContainerList';
 
 /* ============================================================================
  * Fixtures
@@ -94,6 +102,25 @@ const CONTAINER: Container = {
   ports: [],
   labels: {},
 };
+
+/**
+ * A container carrying every fact the wide table's columns show — a reference
+ * with a digest, a published port, an uptime and a label — so a width case can
+ * assert that the folded column still shows them all.
+ */
+const DIGEST = 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+const DETAILED_CONTAINER: Container = {
+  id: 'c0n71a1ner00000000000002',
+  name: 'payment-gateway',
+  image: `ghcr.io/fleetview/payment-gateway:1.4.0@${DIGEST}`,
+  state: 'running',
+  status: 'Up 4 minutes',
+  ports: [{ private_port: 8080, public_port: 18080, type: 'tcp', ip: '0.0.0.0' }],
+  labels: { 'fleetview.host': 'sim-host-b' },
+};
+
+/** The image digest as the table shows it: `sha256:` plus its first twelve hex characters. */
+const SHORT_DIGEST = 'sha256:0123456789ab';
 
 /**
  * Two successive receipts on the host row (`hosts.last_report_at`), one report
@@ -146,6 +173,20 @@ function hostDetailWith(
  */
 const TABLE_CAPTION = 'Containers on this host';
 const SCROLL_REGION_NAME = `Scrollable table: ${TABLE_CAPTION}`;
+
+/** The seven column headings of the wide table, in document order. */
+const WIDE_HEADERS = ['Name', 'State', 'Image', 'Ports', 'Uptime', 'Labels', 'Actions'];
+
+/** The one column heading of the compact layout. */
+const COMPACT_HEADERS = ['Container'];
+
+/**
+ * The two boxes the width cases measure: the 1032 px card body a 1280 px
+ * viewport leaves, and the 279 px a 375 px viewport leaves at the narrowest
+ * supported width (finding HOSTOPS-F02).
+ */
+const WIDE_BOX_WIDTH = 1032;
+const NARROW_BOX_WIDTH = 279;
 
 /**
  * The two causes, as the panel above the table states them and as the pull
@@ -286,6 +327,60 @@ function ancestorsBetween(element: HTMLElement, root: HTMLElement): HTMLElement[
     ancestors.push(node);
   }
   return ancestors;
+}
+
+/** The headings of the inventory table, in document order. */
+function headersOf(container: HTMLElement): (string | null)[] {
+  const table = within(container).getByRole('table', { name: TABLE_CAPTION });
+  return within(table)
+    .getAllByRole('columnheader')
+    .map((cell) => cell.textContent);
+}
+
+/** A ResizeObserver the case drives itself, so the measured width is explicit. */
+interface ControlledResizeObserver {
+  /** Delivers one content-box width to every callback the table registered. */
+  resize(width: number): void;
+}
+
+/**
+ * Replaces the global ResizeObserver with one that never fires on its own: the
+ * case decides which width the table measures, so the wide and compact layouts
+ * are asserted against a box it chose instead of one the harness reported.
+ */
+function installControlledResizeObserver(): ControlledResizeObserver {
+  const callbacks: ResizeObserverCallback[] = [];
+
+  class Observer implements ResizeObserver {
+    constructor(callback: ResizeObserverCallback) {
+      callbacks.push(callback);
+    }
+
+    observe(): void {
+      // Notifications are fired by the case, not on observe.
+    }
+
+    unobserve(): void {
+      // Nothing to release.
+    }
+
+    disconnect(): void {
+      // Nothing to release.
+    }
+  }
+
+  vi.stubGlobal('ResizeObserver', Observer);
+
+  return {
+    resize(width: number): void {
+      const entry = {
+        contentRect: { width, height: 0, top: 0, left: 0, right: width, x: 0, y: 0 },
+      } as unknown as ResizeObserverEntry;
+      for (const callback of callbacks) {
+        callback([entry], {} as ResizeObserver);
+      }
+    },
+  };
 }
 
 beforeEach(() => {
@@ -429,6 +524,106 @@ describe('ContainerList: the table primitive owns the only horizontal scroll reg
       (ancestor) => window.getComputedStyle(ancestor).overflowX,
     );
     expect(ancestorOverflow).not.toContain('auto');
+  });
+});
+
+/* ============================================================================
+ * Width: the table folds into one column below the breakpoint
+ * ========================================================================== */
+
+describe('ContainerList: the inventory folds into one stacked column at a narrow width', () => {
+  it('draws the seven-column table with the ACTIONS column pinned while the box is unmeasured', async () => {
+    // The observer is installed and never fired: the box has reported no width
+    // yet, which is the first paint and a host without ResizeObserver alike.
+    installControlledResizeObserver();
+    installStub(() => ({ body: [DETAILED_CONTAINER] }));
+
+    const { container } = renderWithProviders(<ContainerList hostId={HOST_ID} />);
+    expect(await screen.findByText('payment-gateway')).toBeInTheDocument();
+
+    expect(headersOf(container)).toEqual(WIDE_HEADERS);
+
+    // The wide table's ACTIONS header is the pinned cell: sticky to the
+    // scroller's trailing edge, which is what keeps the controls on screen
+    // above the breakpoint (plan 0.7.5).
+    const actionsHeader = screen.getByRole('columnheader', { name: 'Actions' });
+    expect(actionsHeader.style.position).toBe('sticky');
+    expect(actionsHeader.style.right).toBe('0px');
+  });
+
+  it('folds each row into one stacked column with its state readable at 375 px', async () => {
+    const observer = installControlledResizeObserver();
+    installStub(() => ({ body: [DETAILED_CONTAINER] }));
+
+    const { container } = renderWithProviders(<ContainerList hostId={HOST_ID} />);
+    expect(await screen.findByText('payment-gateway')).toBeInTheDocument();
+
+    act(() => {
+      observer.resize(NARROW_BOX_WIDTH);
+    });
+
+    // One column, and nothing pinned over it: no header or body cell is
+    // sticky, so the STATE cell can no longer be covered by an ACTIONS cell at
+    // rest (finding HOSTOPS-F02).
+    expect(headersOf(container)).toEqual(COMPACT_HEADERS);
+    const cells = [...screen.getAllByRole('columnheader'), ...screen.getAllByRole('cell')];
+    expect(cells.length).toBeGreaterThan(1);
+    for (const cell of cells) {
+      expect(cell.style.position).not.toBe('sticky');
+      expect(cell.style.right).not.toBe('0px');
+    }
+
+    // The state badge is on screen, in the row itself.
+    expect(screen.getByText('running')).toBeInTheDocument();
+
+    // Every fact the wide columns carried is still there, under the wide
+    // table's own column wording as its label.
+    for (const label of ['Image', 'Ports', 'Uptime', 'Labels']) {
+      expect(screen.getByText(label)).toBeInTheDocument();
+    }
+    expect(screen.getByText('ghcr.io/fleetview/payment-gateway:1.4.0')).toBeInTheDocument();
+    expect(screen.getByText(SHORT_DIGEST)).toBeInTheDocument();
+    expect(screen.getByText(SHORT_DIGEST)).toHaveAttribute('title', DIGEST);
+    expect(screen.getByText('0.0.0.0:18080→8080/tcp')).toBeInTheDocument();
+    expect(screen.getByText('4 minutes')).toBeInTheDocument();
+    expect(screen.getByText('fleetview.host=sim-host-b')).toBeInTheDocument();
+
+    // The row's controls survive the fold behind the same operator gate, with
+    // the same accessible names.
+    expect(await screen.findByRole('button', { name: 'Start payment-gateway' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Restart' })).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'View logs for payment-gateway' }),
+    ).toBeInTheDocument();
+  });
+
+  it('keeps the seven-column table at the breakpoint and returns to it when the box grows', async () => {
+    const observer = installControlledResizeObserver();
+    installStub(() => ({ body: [DETAILED_CONTAINER] }));
+
+    const { container } = renderWithProviders(<ContainerList hostId={HOST_ID} />);
+    expect(await screen.findByText('payment-gateway')).toBeInTheDocument();
+
+    // One pixel below the breakpoint folds; the breakpoint itself does not, and
+    // a wide card is the table it always was — ACTIONS header pinned included.
+    act(() => {
+      observer.resize(CONTAINER_LIST_COMPACT_BREAKPOINT_PX - 1);
+    });
+    expect(headersOf(container)).toEqual(COMPACT_HEADERS);
+
+    act(() => {
+      observer.resize(CONTAINER_LIST_COMPACT_BREAKPOINT_PX);
+    });
+    expect(headersOf(container)).toEqual(WIDE_HEADERS);
+
+    act(() => {
+      observer.resize(WIDE_BOX_WIDTH);
+    });
+    expect(headersOf(container)).toEqual(WIDE_HEADERS);
+    const actionsHeader = screen.getByRole('columnheader', { name: 'Actions' });
+    expect(actionsHeader.style.position).toBe('sticky');
+    expect(actionsHeader.style.right).toBe('0px');
   });
 });
 

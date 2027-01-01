@@ -12,6 +12,21 @@
  * no copy of the rows — server state stays in TanStack Query and is read from
  * the cache on render (plan 0.14.1).
  *
+ * The table folds to the box it is drawn in. Its wrapper is measured with a
+ * `ResizeObserver`, and a box narrower than
+ * `CONTAINER_LIST_COMPACT_BREAKPOINT_PX` gets one `Container` column whose
+ * cell stacks the container's whole identity: the name block beside the state
+ * badge, then the labelled image, ports, uptime and labels, then the row's
+ * controls. The seven columns cannot serve that box: at a 375 px viewport the
+ * card body measures 279 px while the seven columns need about 960 px, so the
+ * ACTIONS column pinned to the scroller's trailing edge (`pin: 'end'`, opaque
+ * and sticky) covers the STATE column at rest and the operator cannot read the
+ * state the tab exists to show (plan 0.7.5). Above the breakpoint the seven
+ * columns keep their own layout, pin included — a 768 px viewport leaves a
+ * 520 px body — and an unmeasured box stays wide, so the first paint and a
+ * host without `ResizeObserver` render the seven-column table unchanged, the
+ * rule `LogSearch`'s results table follows.
+ *
  * Four states are distinct, and the two failures the control plane separates
  * are two different sentences under one heading, `runtime unavailable`
  * (plan 0.7.5):
@@ -76,7 +91,17 @@ import { Card } from '../../components/ui/Card';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
-import { colors, fonts, fontSizes, lineHeight, radii, space } from '../../theme';
+import {
+  colors,
+  fonts,
+  fontSizes,
+  fontWeights,
+  lineHeight,
+  radii,
+  space,
+  spacePx,
+  tracking,
+} from '../../theme';
 import { RoleGate } from '../auth/RoleGate';
 import { ContainerActions } from './ContainerActions';
 import { ContainerLogDrawer } from './ContainerLogDrawer';
@@ -160,7 +185,7 @@ const UNKNOWN_STATE_LABEL = 'unknown';
 /** Marks the row whose log drawer is open, so selection is not colour alone. */
 const SELECTED_NOTE = 'selected';
 
-/** Column headers, in display order. */
+/** Column headers of the wide table, in display order. */
 const COLUMN_HEADERS = {
   name: 'Name',
   state: 'State',
@@ -170,6 +195,13 @@ const COLUMN_HEADERS = {
   labels: 'Labels',
   actions: 'Actions',
 } as const;
+
+/**
+ * Header of the compact layout's single column: one cell carries the row's
+ * whole identity — name, state and the labelled facts — so it is named for
+ * what it holds rather than for any one field of the wide table.
+ */
+const COMPACT_COLUMN_HEADER = 'Container';
 
 /**
  * Column widths, as percentages of the table: layout geometry rather than
@@ -182,11 +214,14 @@ const COLUMN_HEADERS = {
  * follow their percentage at desktop width. Measured on a 1280 px viewport in
  * the 1032 px card: the actions column takes about 286 px — enough for the four
  * controls on one row (249.45 px) with room to spare — and the table sits
- * inside the card with no horizontal scroll. At 768 and 375 the six data
- * columns are already at their content width, so the pinned actions column
- * collapses to its own floor (about 96 px, the widest single control) and the
- * data columns keep 82 % and 66 % of the scroll region visible beside it
- * (plan 0.7.5).
+ * inside the card with no horizontal scroll. At 768 the six data columns are
+ * already at their content width, so the pinned actions column collapses to
+ * its own floor (about 96 px, the widest single control) and the data columns
+ * keep 82 % of the scroll region visible beside it (plan 0.7.5). A box
+ * narrower than `CONTAINER_LIST_COMPACT_BREAKPOINT_PX` — the 279 px a 375 px
+ * viewport leaves inside the card — no longer draws these seven columns at
+ * all: 279 px leaves too little beside the 96 px pin for the state to be read,
+ * so the compact single column takes over there.
  */
 const COLUMN_WIDTHS = {
   name: '14%',
@@ -558,6 +593,297 @@ const ACTIONS_CELL_STYLE: CSSProperties = {
   minWidth: 0,
 };
 
+/**
+ * Width, in px, below which the inventory table folds into one stacked column.
+ * Seven steps of the spacing scale (448 px) is layout geometry derived from the
+ * token scale, and it is the same fold the log results table takes
+ * (`LOG_RESULTS_COMPACT_BREAKPOINT_PX`). It keeps a 768 px viewport — a 520 px
+ * card body — on the seven-column table with its pinned ACTIONS column, and
+ * folds the 279 px body a 375 px viewport leaves inside the card, where the pin
+ * covers the STATE column at rest.
+ */
+export const CONTAINER_LIST_COMPACT_BREAKPOINT_PX = spacePx[8] * 7;
+
+/**
+ * The box the table is drawn in, measured with a `ResizeObserver` so a narrow
+ * card can fold the seven columns into one stacked column. It carries
+ * `minWidth: 0` and no overflow at all: `Table` owns the only horizontal
+ * scroll region, and a wrapper that set one of its own would nest a second
+ * scroller around it and clip the region's focus ring away.
+ */
+const TABLE_WRAPPER_STYLE: CSSProperties = {
+  minWidth: 0,
+};
+
+/*
+ * The compact cell has the card body to itself, and that body is as narrow as
+ * 279 px at a 375 px viewport: an unbroken container name, image reference,
+ * port mapping or label must not set the single column's minimum width and
+ * push the cell past the card. Each compact text style is its wide twin with
+ * `overflowWrap: 'anywhere'` — the only difference between the two layouts'
+ * text, so the words stay the same and only the breaking does not.
+ */
+const COMPACT_NAME_STYLE: CSSProperties = { ...NAME_STYLE, overflowWrap: 'anywhere' };
+const COMPACT_NAME_SELECTED_STYLE: CSSProperties = {
+  ...NAME_SELECTED_STYLE,
+  overflowWrap: 'anywhere',
+};
+const COMPACT_TEXT_STYLE: CSSProperties = { ...TEXT_STYLE, overflowWrap: 'anywhere' };
+const COMPACT_MONO_STYLE: CSSProperties = { ...MONO_STYLE, overflowWrap: 'anywhere' };
+const COMPACT_MUTED_STYLE: CSSProperties = { ...MUTED_STYLE, overflowWrap: 'anywhere' };
+const COMPACT_IDENTIFIER_STYLE: CSSProperties = { ...IDENTIFIER_STYLE, overflowWrap: 'anywhere' };
+
+/**
+ * The text styles one layout paints a cell's contents with. Both layouts call
+ * the same renderers ({@link renderName} and the field renderers below) and so
+ * show the same words, values, placeholders and tooltips; only the wrapping
+ * differs between the wide table and the compact cell.
+ */
+interface CellTextStyles {
+  /** The name block, resting and marked (`selected`). */
+  readonly nameBlock: CSSProperties;
+  readonly nameBlockSelected: CSSProperties;
+  /** The container's name, resting and marked. */
+  readonly name: CSSProperties;
+  readonly nameSelected: CSSProperties;
+  /** Primary body text: the image reference and the labels. */
+  readonly text: CSSProperties;
+  /** Monospace values an operator compares character by character. */
+  readonly mono: CSSProperties;
+  /** Secondary prose: placeholders and `digest not reported`. */
+  readonly muted: CSSProperties;
+  /** Short ids and digests, muted and small. */
+  readonly identifier: CSSProperties;
+}
+
+/** The seven-column table's text styles. */
+const WIDE_CELL_STYLES: CellTextStyles = {
+  nameBlock: NAME_CELL_STYLE,
+  nameBlockSelected: NAME_CELL_SELECTED_STYLE,
+  name: NAME_STYLE,
+  nameSelected: NAME_SELECTED_STYLE,
+  text: TEXT_STYLE,
+  mono: MONO_STYLE,
+  muted: MUTED_STYLE,
+  identifier: IDENTIFIER_STYLE,
+};
+
+/** The compact single column's: the same styles, breaking anywhere. */
+const COMPACT_CELL_STYLES: CellTextStyles = {
+  nameBlock: NAME_CELL_STYLE,
+  nameBlockSelected: NAME_CELL_SELECTED_STYLE,
+  name: COMPACT_NAME_STYLE,
+  nameSelected: COMPACT_NAME_SELECTED_STYLE,
+  text: COMPACT_TEXT_STYLE,
+  mono: COMPACT_MONO_STYLE,
+  muted: COMPACT_MUTED_STYLE,
+  identifier: COMPACT_IDENTIFIER_STYLE,
+};
+
+/**
+ * One container in the compact layout: the head row, then the labelled facts,
+ * then the row's controls. `minWidth: 0` lets the stack shrink to the card's
+ * content width rather than to its widest unbreakable child.
+ */
+const COMPACT_ENTRY_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[2],
+  minWidth: 0,
+};
+
+/**
+ * The compact entry's head row: the wide table's name block beside the state
+ * badge. It wraps rather than widening the cell, so a long container name puts
+ * the badge on the line below instead of pushing it out of the card.
+ */
+const COMPACT_HEAD_STYLE: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'center',
+  gap: space[2],
+  minWidth: 0,
+};
+
+/**
+ * One labelled fact of a compact entry: the wide table's column-header words
+ * beside the cell content that column draws. The label keeps its own width and
+ * the value takes the rest of the line, so the fact never wraps between the
+ * two at 279 px.
+ */
+const COMPACT_FACT_STYLE: CSSProperties = {
+  display: 'flex',
+  alignItems: 'baseline',
+  gap: space[2],
+  minWidth: 0,
+};
+
+/**
+ * A compact fact's label: the treatment the table primitive gives the column
+ * header it stands in for — muted, small, semibold, uppercase and tracked,
+ * from the same tokens `Table.tsx`'s header cell uses, since that style is the
+ * primitive's own. It never shrinks or wraps: the value beside it is what
+ * wraps.
+ */
+const COMPACT_FACT_LABEL_STYLE: CSSProperties = {
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xs,
+  fontWeight: fontWeights.semibold,
+  lineHeight: lineHeight.tight,
+  letterSpacing: tracking.wide,
+  textTransform: 'uppercase',
+  whiteSpace: 'nowrap',
+  flexShrink: 0,
+};
+
+/**
+ * A compact fact's value: the rest of the row. `flexGrow` hands it the width
+ * the label leaves and `minWidth: 0` lets it shrink below its content, so the
+ * value wraps inside the card.
+ */
+const COMPACT_FACT_VALUE_STYLE: CSSProperties = {
+  flexGrow: 1,
+  minWidth: 0,
+};
+
+/**
+ * The compact entry's controls: the wide table's `ContainerActions` group at
+ * the start of the stacked cell instead of against the trailing edge of the
+ * pinned column that holds it there.
+ */
+const COMPACT_ACTIONS_STYLE: CSSProperties = {
+  display: 'flex',
+  justifyContent: 'flex-start',
+  minWidth: 0,
+};
+
+/* ============================================================================
+ * Cell content — one renderer per field, shared by both layouts
+ * ========================================================================== */
+
+/**
+ * The name block: the container's name, the short id beneath it and the
+ * `selected` note while its log drawer is open, titled with the full id. The
+ * wide Name column and the compact entry's head row both draw this one
+ * element, so the words, the tooltip and the selection mark cannot drift
+ * between the layouts.
+ */
+function renderName(container: Container, marked: boolean, styles: CellTextStyles): ReactElement {
+  const called = container.name.trim();
+  return (
+    <div style={marked ? styles.nameBlockSelected : styles.nameBlock} title={container.id}>
+      <span style={marked ? styles.nameSelected : styles.name}>
+        {called === '' ? shortContainerId(container.id) : container.name}
+      </span>
+      <span style={styles.identifier}>{shortContainerId(container.id)}</span>
+      {marked ? <span style={SELECTED_NOTE_STYLE}>{SELECTED_NOTE}</span> : null}
+    </div>
+  );
+}
+
+/** The state badge: the raw daemon state text in the tone plan 0.7.5 gives it. */
+function renderState(container: Container): ReactElement {
+  return (
+    <StatusBadge tone={containerStateTone(container.state)} label={stateLabel(container.state)} />
+  );
+}
+
+/**
+ * The image: the reference over the digest the daemon reported, or
+ * `digest not reported` when it reported none, with the full image in the
+ * reference's `title` and the full digest in the digest's.
+ */
+function renderImage(container: Container, styles: CellTextStyles): ReactElement {
+  const image = splitImage(container.image);
+  return (
+    <div style={STACK_STYLE}>
+      <span
+        style={image.reference === '' ? styles.muted : styles.mono}
+        title={container.image === '' ? undefined : container.image}
+      >
+        {image.reference === '' ? PLACEHOLDER : image.reference}
+      </span>
+      {image.digest === null ? (
+        <span style={styles.muted}>{DIGEST_UNREPORTED}</span>
+      ) : (
+        <span style={styles.identifier} title={image.digest}>
+          {truncatedDigest(image.digest)}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** Every published port mapping, comma-separated, or the placeholder when there is none. */
+function renderPorts(container: Container, styles: CellTextStyles): ReactElement {
+  const mappings = container.ports.map(formatPort);
+  if (mappings.length === 0) {
+    return <span style={styles.muted}>{PLACEHOLDER}</span>;
+  }
+  return <span style={styles.mono}>{mappings.join(', ')}</span>;
+}
+
+/** The duration the daemon's status string carries, titled with the raw status. */
+function renderUptime(container: Container, styles: CellTextStyles): ReactElement {
+  const uptime = formatUptime(container.status);
+  return (
+    <span
+      style={uptime === PLACEHOLDER ? styles.muted : styles.text}
+      title={container.status === '' ? undefined : container.status}
+    >
+      {uptime}
+    </span>
+  );
+}
+
+/** The label pairs the daemon reported, titled with the whole list. */
+function renderLabels(container: Container, styles: CellTextStyles): ReactElement {
+  const labels = summariseLabels(container.labels);
+  if (labels.visible === '') {
+    return <span style={styles.muted}>{PLACEHOLDER}</span>;
+  }
+  return (
+    <span style={styles.text} title={labels.all}>
+      {labels.visible}
+    </span>
+  );
+}
+
+/**
+ * The row's controls: the one `ContainerActions` group, wrapped in the cell
+ * geometry of the layout drawing it — against the trailing edge of the pinned
+ * column in the wide table, at the start of the stacked cell in the compact
+ * one. The component, its props, its role gate and its accessible names are
+ * the same in both layouts.
+ */
+function renderActions(
+  container: Container,
+  hostId: string,
+  onOpenLogs: ((container: Container) => void) | undefined,
+  cellStyle: CSSProperties,
+): ReactElement {
+  return (
+    <div style={cellStyle}>
+      <ContainerActions hostId={hostId} container={container} onOpenLogs={onOpenLogs} size="sm" />
+    </div>
+  );
+}
+
+/**
+ * One labelled fact of the compact entry: the wide table's column-header words
+ * as the label and the very cell content the wide column draws as the value,
+ * so the folded layout's copy and values are the table's own.
+ */
+function renderFact(label: string, value: ReactElement): ReactElement {
+  return (
+    <div style={COMPACT_FACT_STYLE}>
+      <span style={COMPACT_FACT_LABEL_STYLE}>{label}</span>
+      <div style={COMPACT_FACT_VALUE_STYLE}>{value}</div>
+    </div>
+  );
+}
+
 /* ============================================================================
  * Component
  * ========================================================================== */
@@ -610,11 +936,12 @@ function useHostLastReportAt(hostId: string): string | null {
  * One host's container inventory: the table, the pull-image form for that host
  * and the log drawer a row opens. Every piece of server state comes from the
  * `useContainers` cache on render; the only local state is which container's
- * log drawer this component opened and the last read failure, held only while
- * the cache has no rows so a retry cannot blank the error state. The host
- * row's `last_report_at` the read re-arms on is observed from the `['host',
- * id]` entry the host-detail route polls — nothing is fetched or polled for it
- * here.
+ * log drawer this component opened, the last read failure — held only while
+ * the cache has no rows so a retry cannot blank the error state — and the width
+ * of the box the table is drawn in, which decides between the seven-column
+ * table and the compact single column. The host row's `last_report_at` the read
+ * re-arms on is observed from the `['host', id]` entry the host-detail route
+ * polls — nothing is fetched or polled for it here.
  */
 export function ContainerList({
   hostId,
@@ -629,7 +956,36 @@ export function ContainerList({
   const { data, error, isLoading, isFetching, refetch } = useContainers(hostId, { all: true });
   const [selected, setSelected] = useState<SelectedContainer | null>(null);
   const [lastFailure, setLastFailure] = useState<RetainedFailure | null>(null);
+  const [tableWidth, setTableWidth] = useState<number | null>(null);
   const hostLastReportAt = useHostLastReportAt(hostId);
+
+  /*
+   * The width of the box the table is drawn in, measured so a narrow card can
+   * fold the seven columns into one stacked column instead of leaving the STATE
+   * column behind the pinned ACTIONS cell. A callback ref rather than an effect
+   * because the measured box mounts with the card body and is absent while the
+   * component renders its no-host state, so it can attach more than once: React
+   * calls the callback with the node on attach and its cleanup on detach, and
+   * the observer follows the box either way. It is disconnected when the box
+   * detaches, and nothing else is left running.
+   */
+  const measureTable = useCallback((node: HTMLDivElement | null): (() => void) | void => {
+    if (node === null || typeof ResizeObserver === 'undefined') {
+      return undefined;
+    }
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (entry === undefined) {
+        return;
+      }
+      const { width } = entry.contentRect;
+      setTableWidth((previous) => (previous === width ? previous : width));
+    });
+    observer.observe(node);
+    return () => {
+      observer.disconnect();
+    };
+  }, []);
 
   // query-core's `fetchState` clears `error` and sets `status: 'pending'` on
   // every fetch of a query that holds no `data`
@@ -694,132 +1050,99 @@ export function ContainerList({
     setSelected(null);
   }, []);
 
+  // Below the breakpoint the seven columns cannot keep the STATE column readable
+  // beside the pinned ACTIONS column, so the table folds into one stacked
+  // column; an unmeasured or zero width stays wide, so the first paint — and a
+  // host without `ResizeObserver` — renders the seven-column table unchanged.
+  const compactTable =
+    tableWidth !== null && tableWidth > 0 && tableWidth < CONTAINER_LIST_COMPACT_BREAKPOINT_PX;
+
   const columns = useMemo<TableColumn<Container>[]>(() => {
-    const nameColumn: TableColumn<Container> = {
-      key: 'name',
-      header: COLUMN_HEADERS.name,
-      width: COLUMN_WIDTHS.name,
-      render: (container) => {
-        const marked = container.id === markedContainerId;
-        const called = container.name.trim();
-        return (
-          <div style={marked ? NAME_CELL_SELECTED_STYLE : NAME_CELL_STYLE} title={container.id}>
-            <span style={marked ? NAME_SELECTED_STYLE : NAME_STYLE}>
-              {called === '' ? shortContainerId(container.id) : container.name}
-            </span>
-            <span style={IDENTIFIER_STYLE}>{shortContainerId(container.id)}</span>
-            {marked ? <span style={SELECTED_NOTE_STYLE}>{SELECTED_NOTE}</span> : null}
+    const wideColumns: TableColumn<Container>[] = [
+      {
+        key: 'name',
+        header: COLUMN_HEADERS.name,
+        width: COLUMN_WIDTHS.name,
+        render: (container) =>
+          renderName(container, container.id === markedContainerId, WIDE_CELL_STYLES),
+      },
+      {
+        key: 'state',
+        header: COLUMN_HEADERS.state,
+        width: COLUMN_WIDTHS.state,
+        render: renderState,
+      },
+      {
+        key: 'image',
+        header: COLUMN_HEADERS.image,
+        width: COLUMN_WIDTHS.image,
+        render: (container) => renderImage(container, WIDE_CELL_STYLES),
+      },
+      {
+        key: 'ports',
+        header: COLUMN_HEADERS.ports,
+        width: COLUMN_WIDTHS.ports,
+        render: (container) => renderPorts(container, WIDE_CELL_STYLES),
+      },
+      {
+        key: 'uptime',
+        header: COLUMN_HEADERS.uptime,
+        width: COLUMN_WIDTHS.uptime,
+        render: (container) => renderUptime(container, WIDE_CELL_STYLES),
+      },
+      {
+        key: 'labels',
+        header: COLUMN_HEADERS.labels,
+        width: COLUMN_WIDTHS.labels,
+        render: (container) => renderLabels(container, WIDE_CELL_STYLES),
+      },
+      // Rows are not clickable (no `onRowClick` on `Table`): plan 0.9.2 exposes
+      // no container detail route, so the action cell is the only interactive
+      // area and the tab order runs down its controls. The column is pinned to
+      // the scroll region's trailing edge (`pin: 'end'`), so those controls stay
+      // on screen at 768 where the data columns scroll behind them; a narrower
+      // box takes the compact column below, which pins nothing.
+      {
+        key: 'actions',
+        header: COLUMN_HEADERS.actions,
+        align: 'right',
+        pin: 'end',
+        render: (container) =>
+          renderActions(container, hostId, handleOpenLogs, ACTIONS_CELL_STYLE),
+      },
+    ];
+
+    /*
+     * The one-column table for a box narrower than the breakpoint: each row's
+     * whole identity in one cell — the name block beside the state badge, the
+     * labelled image, ports, uptime and labels, then the controls at the start
+     * of the cell — so the state is on screen at rest with no column pinned
+     * over it and no horizontal scroll. The caption and rowKey are the wide
+     * table's, so the table keeps its accessible name and its row identity
+     * across the switch (finding HOSTOPS-F02, plan 0.7.5).
+     */
+    const compactColumns: TableColumn<Container>[] = [
+      {
+        key: 'container',
+        header: COMPACT_COLUMN_HEADER,
+        render: (container) => (
+          <div style={COMPACT_ENTRY_STYLE}>
+            <div style={COMPACT_HEAD_STYLE}>
+              {renderName(container, container.id === markedContainerId, COMPACT_CELL_STYLES)}
+              {renderState(container)}
+            </div>
+            {renderFact(COLUMN_HEADERS.image, renderImage(container, COMPACT_CELL_STYLES))}
+            {renderFact(COLUMN_HEADERS.ports, renderPorts(container, COMPACT_CELL_STYLES))}
+            {renderFact(COLUMN_HEADERS.uptime, renderUptime(container, COMPACT_CELL_STYLES))}
+            {renderFact(COLUMN_HEADERS.labels, renderLabels(container, COMPACT_CELL_STYLES))}
+            {renderActions(container, hostId, handleOpenLogs, COMPACT_ACTIONS_STYLE)}
           </div>
-        );
+        ),
       },
-    };
+    ];
 
-    const stateColumn: TableColumn<Container> = {
-      key: 'state',
-      header: COLUMN_HEADERS.state,
-      width: COLUMN_WIDTHS.state,
-      render: (container) => (
-        <StatusBadge tone={containerStateTone(container.state)} label={stateLabel(container.state)} />
-      ),
-    };
-
-    const imageColumn: TableColumn<Container> = {
-      key: 'image',
-      header: COLUMN_HEADERS.image,
-      width: COLUMN_WIDTHS.image,
-      render: (container) => {
-        const image = splitImage(container.image);
-        return (
-          <div style={STACK_STYLE}>
-            <span
-              style={image.reference === '' ? MUTED_STYLE : MONO_STYLE}
-              title={container.image === '' ? undefined : container.image}
-            >
-              {image.reference === '' ? PLACEHOLDER : image.reference}
-            </span>
-            {image.digest === null ? (
-              <span style={MUTED_STYLE}>{DIGEST_UNREPORTED}</span>
-            ) : (
-              <span style={IDENTIFIER_STYLE} title={image.digest}>
-                {truncatedDigest(image.digest)}
-              </span>
-            )}
-          </div>
-        );
-      },
-    };
-
-    const portsColumn: TableColumn<Container> = {
-      key: 'ports',
-      header: COLUMN_HEADERS.ports,
-      width: COLUMN_WIDTHS.ports,
-      render: (container) => {
-        const mappings = container.ports.map(formatPort);
-        if (mappings.length === 0) {
-          return <span style={MUTED_STYLE}>{PLACEHOLDER}</span>;
-        }
-        return <span style={MONO_STYLE}>{mappings.join(', ')}</span>;
-      },
-    };
-
-    const uptimeColumn: TableColumn<Container> = {
-      key: 'uptime',
-      header: COLUMN_HEADERS.uptime,
-      width: COLUMN_WIDTHS.uptime,
-      render: (container) => {
-        const uptime = formatUptime(container.status);
-        return (
-          <span
-            style={uptime === PLACEHOLDER ? MUTED_STYLE : TEXT_STYLE}
-            title={container.status === '' ? undefined : container.status}
-          >
-            {uptime}
-          </span>
-        );
-      },
-    };
-
-    const labelsColumn: TableColumn<Container> = {
-      key: 'labels',
-      header: COLUMN_HEADERS.labels,
-      width: COLUMN_WIDTHS.labels,
-      render: (container) => {
-        const labels = summariseLabels(container.labels);
-        if (labels.visible === '') {
-          return <span style={MUTED_STYLE}>{PLACEHOLDER}</span>;
-        }
-        return (
-          <span style={TEXT_STYLE} title={labels.all}>
-            {labels.visible}
-          </span>
-        );
-      },
-    };
-
-    // Rows are not clickable (no `onRowClick` on `Table`): plan 0.9.2 exposes
-    // no container detail route, so the action cell is the only interactive
-    // area and the tab order runs down its controls. The column is pinned to
-    // the scroll region's trailing edge (`pin: 'end'`), so those controls stay
-    // on screen at 768 and 375 where the data columns scroll behind them.
-    const actionsColumn: TableColumn<Container> = {
-      key: 'actions',
-      header: COLUMN_HEADERS.actions,
-      align: 'right',
-      pin: 'end',
-      render: (container) => (
-        <div style={ACTIONS_CELL_STYLE}>
-          <ContainerActions
-            hostId={hostId}
-            container={container}
-            onOpenLogs={handleOpenLogs}
-            size="sm"
-          />
-        </div>
-      ),
-    };
-
-    return [nameColumn, stateColumn, imageColumn, portsColumn, uptimeColumn, labelsColumn, actionsColumn];
-  }, [handleOpenLogs, hostId, markedContainerId]);
+    return compactTable ? compactColumns : wideColumns;
+  }, [compactTable, handleOpenLogs, hostId, markedContainerId]);
 
   if (hostId === '') {
     return (
@@ -873,7 +1196,15 @@ export function ContainerList({
           </>
         }
       >
-        {body}
+        {/*
+          The observer's element is the card body, rendered in every state so
+          the measurement survives the error-without-rows state and the pull
+          card below is not measured in its place; the table itself is the same
+          primitive in both layouts, only its columns change.
+        */}
+        <div ref={measureTable} style={TABLE_WRAPPER_STYLE}>
+          {body}
+        </div>
       </Card>
 
       {/* The pull is an operator action (plan 0.7.3): a viewer reads why the

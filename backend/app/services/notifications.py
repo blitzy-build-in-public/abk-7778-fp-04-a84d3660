@@ -1405,6 +1405,12 @@ async def stop() -> None:
     Any ``queue_full`` row write a commit hook scheduled is awaited first, so a
     job that never reached its queue is recorded as a full queue rather than as
     a shutdown. Idempotent: a second call finds no tasks and no queued rows.
+
+    The write that fails the queued rows finishes before a cancellation of this
+    call propagates (see :func:`_finish_queued_deliveries`): the lifespan cancels
+    the shutdown step that calls this function once its share of the deadline is
+    spent, and a commit interrupted there would leave the session behind it stuck
+    in progress and the rows recorded as neither delivered nor failed.
     """
     tasks = list(_tasks)
     _tasks.clear()
@@ -1423,7 +1429,7 @@ async def stop() -> None:
     if _background:
         await asyncio.wait(set(_background), timeout=SHUTDOWN_BUDGET_SECONDS)
     _drain_queues()
-    await _fail_queued_deliveries("shutdown")
+    await _finish_queued_deliveries("shutdown")
 
 
 async def cancel_workers() -> int:
@@ -1905,6 +1911,27 @@ async def _mark_delivery(delivery_id: int, **fields: Any) -> None:
             delivery_id,
             type(error).__name__,
         )
+
+
+async def _finish_queued_deliveries(error_text: str) -> int:
+    """Mark the queued rows failed, finishing the write even when the caller is cancelled.
+
+    :func:`stop` is one step of the application shutdown, which cancels a step whose share
+    of the deadline runs out (``app.main._run_shutdown_step``). Cancelling a coroutine inside
+    an awaited commit leaves the session's transaction stuck in progress — it can then be
+    neither committed nor rolled back — and leaves the rows in the state they were in. The
+    write therefore runs in a task of its own: a cancellation waits for that task to finish
+    and only then propagates, so the rows are recorded as ``failed`` and the session behind
+    them stays usable either way.
+    """
+    write = asyncio.ensure_future(_fail_queued_deliveries(error_text))
+    try:
+        return await asyncio.shield(write)
+    except asyncio.CancelledError:
+        # Honour the cancellation once the write has finished: an interrupted commit is not
+        # something the session can recover from afterwards.
+        await asyncio.wait({write})
+        raise
 
 
 async def _fail_queued_deliveries(error_text: str) -> int:

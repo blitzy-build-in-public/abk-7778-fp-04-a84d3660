@@ -3534,39 +3534,41 @@ func TestCapMessageBounds(t *testing.T) {
 }
 
 // hostileLine is one line's text carrying every byte class the sanitiser
-// refuses — a NUL, two invalid lead bytes, a CESU-8 encoded surrogate, a tab, an
-// ESC, a BEL, a DEL and an interior carriage return — plus valid multi-byte
-// text ("café") and a genuine U+FFFD that must survive untouched.
+// replaces and every class it leaves alone: a NUL, two invalid lead bytes, a
+// CESU-8 encoded surrogate and a DEL are replaced, while a tab, an ESC, a BEL
+// and an interior carriage return survive verbatim as ordinary log content —
+// plus valid multi-byte text ("café") and a genuine U+FFFD that must survive
+// untouched.
 // offendingBytes is the count of bytes that each become one U+FFFD: the NUL,
-// 0xFF, 0xFE, the three bytes of the surrogate and the five other control
-// bytes.
+// 0xFF, 0xFE, the three bytes of the surrogate and the DEL.
 func hostileLine() (raw, want string, offendingBytes int) {
 	prefix := testLogTimestamp + " ERROR " + testSourceName + " "
 	raw = prefix + "nul:\x00 ff:\xff fe:\xfe surrogate:\xed\xa0\x80 tab:\t esc:\x1b bel:\x07 del:\x7f cr:\rx caf\u00e9 genuine:\ufffd end"
-	want = prefix + "nul:\ufffd ff:\ufffd fe:\ufffd surrogate:\ufffd\ufffd\ufffd tab:\ufffd esc:\ufffd bel:\ufffd del:\ufffd cr:\ufffdx caf\u00e9 genuine:\ufffd end"
-	return raw, want, 11
+	want = prefix + "nul:\ufffd ff:\ufffd fe:\ufffd surrogate:\ufffd\ufffd\ufffd tab:\t esc:\x1b bel:\x07 del:\ufffd cr:\rx caf\u00e9 genuine:\ufffd end"
+	return raw, want, 7
 }
 
-// assertNoRefusedCharacter fails when a shipped message still carries a byte
-// the control plane refuses in a log line: any C0 control byte or DEL.
-func assertNoRefusedCharacter(t *testing.T, message string) {
+// assertNoRefusedByte fails when a shipped message still carries a byte the
+// control plane refuses in a log line: a NUL or a DEL.
+func assertNoRefusedByte(t *testing.T, message string) {
 	t.Helper()
 	for i := 0; i < len(message); i++ {
-		if c := message[i]; c < 0x20 || c == 0x7f {
-			t.Fatalf("shipped message still carries the control byte %#x: %q", c, message)
+		if c := message[i]; c == 0x00 || c == 0x7f {
+			t.Fatalf("shipped message still carries the refused byte %#x: %q", c, message)
 		}
 	}
 }
 
 // TestFollowSanitisesRefusedCharacters covers the message contract on the
-// follow path: a line read from a log file ships with every C0 control byte,
-// every DEL byte and every invalid UTF-8 byte replaced by U+FFFD. The control
-// plane refuses those characters with a 422 and this tailer drops a batch the
-// control plane refuses, so one such line would otherwise take every line it
-// was packed with out of that host's log pipeline. The level is still parsed
-// from the line and the read position still counts the raw file bytes, so
-// sanitisation neither loses the level nor makes the follower re-read or skip a
-// line.
+// follow path: a line read from a log file ships with each NUL byte, each DEL
+// byte and each invalid UTF-8 byte replaced by U+FFFD, and every other byte —
+// a tab or an ANSI escape included — verbatim, because a line is stored as the
+// file carries it. The control plane refuses a NUL, a DEL and an unpaired
+// surrogate with a 422 and this tailer drops a batch the control plane refuses,
+// so one such line would otherwise take every line it was packed with out of
+// that host's log pipeline. The level is still parsed from the line and the read
+// position still counts the raw file bytes, so sanitisation neither loses the
+// level nor makes the follower re-read or skip a line.
 func TestFollowSanitisesRefusedCharacters(t *testing.T) {
 	h := newHarness(t, nil)
 	src := testSource(t, t.TempDir())
@@ -3588,7 +3590,7 @@ func TestFollowSanitisesRefusedCharacters(t *testing.T) {
 	if !utf8.ValidString(message) {
 		t.Fatalf("delivered message is not valid UTF-8: %q", message)
 	}
-	assertNoRefusedCharacter(t, message)
+	assertNoRefusedByte(t, message)
 	if got := strings.Count(message, "\ufffd"); got != offendingBytes+1 {
 		t.Fatalf("delivered message carries %d U+FFFD, want %d (one per offending byte plus the genuine character)",
 			got, offendingBytes+1)
@@ -3609,9 +3611,10 @@ func TestFollowSanitisesRefusedCharacters(t *testing.T) {
 }
 
 // TestReadSinceSanitisesRefusedCharacters covers the same message contract on
-// the backfill path: a line returned by logs.read carries the sanitised text,
-// not the raw bytes, because the control plane stores what the agent ships.
-// The next line's Offset still counts the hostile line's raw bytes.
+// the backfill path: a line returned by logs.read carries the sanitised text
+// with a tab, an ESC, a BEL and an interior carriage return still verbatim,
+// because the control plane stores the line as the file carries it. The next
+// line's Offset still counts the hostile line's raw bytes.
 func TestReadSinceSanitisesRefusedCharacters(t *testing.T) {
 	h := newHarness(t, nil)
 	src := testSource(t, t.TempDir())
@@ -3633,7 +3636,7 @@ func TestReadSinceSanitisesRefusedCharacters(t *testing.T) {
 	if !utf8.ValidString(message) {
 		t.Fatalf("ReadSince message is not valid UTF-8: %q", message)
 	}
-	assertNoRefusedCharacter(t, message)
+	assertNoRefusedByte(t, message)
 	if got := strings.Count(message, "\ufffd"); got != offendingBytes+1 {
 		t.Fatalf("ReadSince message carries %d U+FFFD, want %d (one per offending byte plus the genuine character)",
 			got, offendingBytes+1)
@@ -3649,9 +3652,11 @@ func TestReadSinceSanitisesRefusedCharacters(t *testing.T) {
 	}
 }
 
-// TestSanitizeMessage pins the replacement rules: valid UTF-8 passes through
-// unchanged — a genuine U+FFFD included — and every C0 control byte, every DEL
-// byte and every invalid UTF-8 byte becomes one U+FFFD.
+// TestSanitizeMessage pins the replacement rules: only a NUL byte, a DEL byte
+// and each invalid UTF-8 byte becomes one U+FFFD; every other valid UTF-8
+// character passes through unchanged — a tab, a BEL, an interior carriage
+// return, an ANSI escape and another C0 control included, as is a genuine
+// U+FFFD — because a line is stored as the file carries it.
 func TestSanitizeMessage(t *testing.T) {
 	cases := []struct {
 		name string
@@ -3663,11 +3668,14 @@ func TestSanitizeMessage(t *testing.T) {
 		{"a genuine replacement character is preserved", "already \ufffd here", "already \ufffd here"},
 		{"a NUL byte becomes a replacement character", "a\x00b", "a\ufffdb"},
 		{"each NUL byte gets its own replacement character", "\x00\x00", "\ufffd\ufffd"},
-		{"a tab becomes a replacement character", "a\tb", "a\ufffdb"},
-		{"a BEL becomes a replacement character", "a\x07b", "a\ufffdb"},
+		{"a tab is unchanged", "a\tb", "a\tb"},
+		{"a BEL is unchanged", "a\x07b", "a\x07b"},
+		{"another C0 control byte is unchanged", "a\x01b", "a\x01b"},
 		{"a DEL becomes a replacement character", "a\x7fb", "a\ufffdb"},
-		{"an interior carriage return becomes a replacement character", "a\rb", "a\ufffdb"},
-		{"each ESC of a colour sequence becomes a replacement character", "\x1b[31mred\x1b[0m", "\ufffd[31mred\ufffd[0m"},
+		{"an interior carriage return is unchanged", "a\rb", "a\rb"},
+		{"an ANSI colour sequence is unchanged", "\x1b[31mred\x1b[0m", "\x1b[31mred\x1b[0m"},
+		{"a tab-separated line survives whole", "2026-05-04T10:15:30Z INFO app qa-batch\tfield2\tfield3", "2026-05-04T10:15:30Z INFO app qa-batch\tfield2\tfield3"},
+		{"an ANSI-coloured line survives whole", "2026-05-04T10:15:30Z INFO app qa-esc \x1b[31mred\x1b[0m", "2026-05-04T10:15:30Z INFO app qa-esc \x1b[31mred\x1b[0m"},
 		{"an invalid single byte becomes a replacement character", "a\xffb", "a\ufffdb"},
 		{"each invalid byte gets its own replacement character", "a\xff\xfeb", "a\ufffd\ufffdb"},
 		{"a CESU-8 surrogate becomes one replacement character per byte", "a\xed\xa0\x80b", "a\ufffd\ufffd\ufffdb"},
@@ -3682,7 +3690,7 @@ func TestSanitizeMessage(t *testing.T) {
 			if !utf8.ValidString(got) {
 				t.Fatalf("sanitizeMessage(%q) = %q, which is not valid UTF-8", tc.text, got)
 			}
-			assertNoRefusedCharacter(t, got)
+			assertNoRefusedByte(t, got)
 		})
 	}
 }

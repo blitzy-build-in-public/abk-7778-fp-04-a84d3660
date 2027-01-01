@@ -1328,3 +1328,82 @@ async def test_lifespan_shutdown_is_bounded_and_still_runs_the_later_steps(
     assert disposed == ["dispose"]
     assert "did not finish within its share of the budget" in caplog.text
     await asyncio.sleep(0)
+
+
+async def test_a_step_cancelled_at_its_budget_finishes_before_the_shutdown_moves_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A step cancelled for overrunning is waited for until it has finished unwinding.
+
+    ``cancel()`` only asks: a step interrupted inside a database round trip — the
+    queued-delivery sweep commits, the failure record a cancelled deployment writes — lets
+    go of its transaction on a later turn of the event loop. A task left running past the
+    shutdown would hold that transaction against the store the steps after it close, and
+    in the test suite against the session the fixtures share, whose close then raises
+    ``IllegalStateChangeError`` (plan 0.14.2). The step below lets go the way such a step
+    does, on a later turn of the loop, and must have done so when the shutdown moves on.
+    """
+    monkeypatch.setattr(main_module, "SHUTDOWN_STEP_SECONDS", 0.05)
+    unwound = asyncio.Event()
+
+    async def overrunning_step(_budget: float) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # The turn a cancelled commit's rollback takes before it lets go.
+            await asyncio.sleep(0)
+            unwound.set()
+            raise
+
+    await main_module._run_shutdown_step("overrunning", overrunning_step, time.monotonic() + 5.0)
+
+    assert unwound.is_set()
+
+
+async def test_a_step_that_ignores_cancellation_does_not_hold_the_shutdown_open(
+    monkeypatch: pytest.MonkeyPatch, caplog: LogCaptureFixture
+) -> None:
+    """A step that swallows its cancellation costs one step's share, and is logged.
+
+    The bounded wait is what keeps a shutdown bounded: a step that ignores cancellation
+    gets no more than the deadline allows, the overrun is visible to an operator, and the
+    steps after it still run.
+    """
+    monkeypatch.setattr(main_module, "SHUTDOWN_STEP_SECONDS", 0.02)
+    release = asyncio.Event()
+
+    async def stubborn_step(_budget: float) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await release.wait()
+
+    started = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger="app.main"):
+        await main_module._run_shutdown_step("stubborn", stubborn_step, time.monotonic() + 5.0)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.0
+    assert "Shutdown step stubborn ignored cancellation and is still running" in caplog.text
+    release.set()
+    await asyncio.sleep(0)
+
+
+async def test_a_step_that_fails_while_stopping_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: LogCaptureFixture
+) -> None:
+    """A failure escaping a cancelled step is reported, not swallowed by the cancellation."""
+    monkeypatch.setattr(main_module, "SHUTDOWN_STEP_SECONDS", 0.02)
+
+    async def failing_step(_budget: float) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError("cleanup failed") from None
+
+    with caplog.at_level(logging.WARNING, logger="app.main"):
+        await main_module._run_shutdown_step("failing", failing_step, time.monotonic() + 5.0)
+
+    assert "Shutdown step failing failed while stopping: RuntimeError: cleanup failed" in (
+        caplog.text
+    )

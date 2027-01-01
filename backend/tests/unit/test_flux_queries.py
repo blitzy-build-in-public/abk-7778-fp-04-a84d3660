@@ -32,8 +32,9 @@ What the suite pins:
 * **The injection refusal**: ``host_id`` is the only interpolated value in a query and it is
   validated as a ULID before it reaches the string, so two renders of one query with two hosts
   differ only at the id.
-* **``availability_query``**: an hourly ``count()`` of the host's cpu samples with
-  ``createEmpty: false``, so a silent hour is a missing point and never a zero.
+* **``availability_query``**: an hourly ``count()`` of the host's cpu samples, read from the
+  hourly bucket at every window width (plan 0.4.4, 0.7.2) with ``createEmpty: false``, so a
+  silent hour is a missing point and never a zero.
 * **``parse_window``**: relative look-backs, explicit ISO pairs, the six-hour default, and
   ``invalid_range`` for anything else.
 * **The line protocol**: the four measurements, the tag sets of plan 0.7.2 with no other tag,
@@ -644,8 +645,8 @@ def _all_rendered_queries() -> dict[str, str]:
         for family in ("cpu", "mem", "disk", "net")
         for resolution in Resolution
     }
-    queries["availability:raw"] = availability_query([HOST_ID], start, stop)
-    queries["availability:hourly"] = availability_query(
+    queries["availability:one-host"] = availability_query([HOST_ID], start, stop)
+    queries["availability:fleet"] = availability_query(
         [HOST_ID, OTHER_HOST_ID], NOW - timedelta(days=7), NOW
     )
     return queries
@@ -689,11 +690,14 @@ def test_availability_query_leaves_a_silent_hour_out() -> None:
     assert "fn: mean" not in query
 
 
-def test_availability_query_answers_a_short_window_from_the_raw_bucket(settings: Settings) -> None:
-    """A window of at most six hours stays on the raw bucket, the same boundary as a chart."""
+def test_availability_query_answers_a_short_window_from_the_hourly_bucket(
+    settings: Settings,
+) -> None:
+    """A window of at most six hours reads the hourly bucket too: six hours is a chart mark."""
     start = NOW - RAW_MAX_WINDOW
     query = availability_query([HOST_ID], start, NOW)
-    assert query.startswith(f'from(bucket: "{settings.influx_bucket_raw}")')
+    assert query.startswith(f'from(bucket: "{settings.influx_bucket_1h}")')
+    assert settings.influx_bucket_raw not in query
     assert "aggregateWindow(every: 1h, fn: count, createEmpty: false)" in query
 
 

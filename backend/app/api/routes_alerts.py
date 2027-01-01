@@ -401,9 +401,11 @@ async def edit_alert_rule(
     leaves the rule in a state it could not have been created in — ``comparison=absent``
     with no target, the ``email`` channel with no recipients, a threshold outside its
     metric's bound — is refused ``422`` with the field named in ``details["fields"]`` and
-    nothing is written. An omitted member keeps its column; an explicit ``null`` clears
-    the two nullable ones. A threshold edit takes effect on the next evaluation, not
-    retroactively (plan 0.4.8, feature 4).
+    nothing is written. A stored member the patch leaves alone is judged for those checks
+    only, so a rule saved before a member's character rule landed still accepts an edit of
+    another member and keeps its stored text as it stands. An omitted member keeps its
+    column; an explicit ``null`` clears the two nullable ones. A threshold edit takes effect
+    on the next evaluation, not retroactively (plan 0.4.8, feature 4).
 
     A rename collides with another rule's name twice over: the service's pre-check answers
     ``409`` in the ordinary case, and a concurrent rename that wins the race the pre-check

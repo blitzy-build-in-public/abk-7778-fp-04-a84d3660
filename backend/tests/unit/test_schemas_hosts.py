@@ -3,10 +3,11 @@
 The module is the whole body surface of the host routes (plan 0.7.3), and this suite pins the
 rules its own docstrings state: a host name is ``^[a-z0-9-]{1,64}$`` and is neither trimmed nor
 case-folded; a host carries at most 32 labels whose keys match ``^[a-z0-9._-]{1,64}$`` and whose
-values are at most 256 characters of printable text — no C0 control character, DEL or unpaired
-surrogate; a log source's path is absolute and confined under its ``allowed_root`` on a path
-boundary, and the normalised path is what the model returns, while its name is free text written
-verbatim and so is printable text too — no C0 control character, DEL or unpaired surrogate; a
+values are at most 256 characters of printable text — no C0 control character other than TAB
+and ESC, no DEL and no unpaired surrogate; a log source's path is absolute and confined under
+its ``allowed_root`` on a path boundary, and the normalised path is what the model returns, while
+its name, its path and its ``allowed_root`` are free text written verbatim and so are printable
+text too — no C0 control character other than TAB and ESC, no DEL and no unpaired surrogate; a
 service check's ``kind`` fixes which
 of ``port`` and ``path`` are meaningful, while the update models judge no cross-field rule because
 a partial body names only the members it changes.
@@ -81,12 +82,13 @@ _LABEL_COUNT_RULE = "a host may carry at most 32 labels"
 _LOG_SOURCE_NAME_TEXT_RULE = (
     "log source name must not contain control characters or unpaired surrogates"
 )
+_LOG_PATH_TEXT_RULE = "log path must not contain control characters or unpaired surrogates"
+_ALLOWED_ROOT_TEXT_RULE = "allowed_root must not contain control characters or unpaired surrogates"
 _LOG_PATH_ABSOLUTE_RULE = "log path must be an absolute path"
 _ALLOWED_ROOT_ABSOLUTE_RULE = "allowed_root must be an absolute path"
 _LOG_PATH_CONTAINMENT_RULE = (
     "log path must be absolute, contain no '..' segment and lie inside its allowed root"
 )
-_NUL_BYTE_RULE = "value must not contain a NUL byte"
 _TARGET_RULE = "target must not contain whitespace or control characters"
 _HTTP_PATH_RULE = (
     "an http check path must start with '/' and contain no whitespace or control character"
@@ -935,17 +937,122 @@ def test_a_log_source_refuses_a_path_outside_its_allowed_root(path: str, allowed
 
 
 @pytest.mark.parametrize(
-    ("path", "allowed_root"),
+    ("path", "allowed_root", "field", "rule"),
     [
-        pytest.param("/var/log/app\x00.log", "/var/log", id="nul-in-the-path"),
-        pytest.param("/var/log/app.log", "/var/log\x00", id="nul-in-the-root"),
+        pytest.param("/var/log/app\x00.log", "/var/log", "path", _LOG_PATH_TEXT_RULE, id="nul"),
+        pytest.param(
+            "/var/log/app\x07.log", "/var/log", "path", _LOG_PATH_TEXT_RULE, id="bell-in-the-path"
+        ),
+        pytest.param(
+            "/var/log/app\n.log", "/var/log", "path", _LOG_PATH_TEXT_RULE, id="newline-in-the-path"
+        ),
+        pytest.param(
+            "/var/log/app\x7f.log", "/var/log", "path", _LOG_PATH_TEXT_RULE, id="del-in-the-path"
+        ),
+        pytest.param(
+            "/var/log/app.log",
+            "/var/log\x00",
+            "allowed_root",
+            _ALLOWED_ROOT_TEXT_RULE,
+            id="nul-in-the-root",
+        ),
+        pytest.param(
+            "/var/log/app.log",
+            "/var/lo\x07g",
+            "allowed_root",
+            _ALLOWED_ROOT_TEXT_RULE,
+            id="bell-in-the-root",
+        ),
+        pytest.param(
+            "/var/log/app.log",
+            "/var/log\n",
+            "allowed_root",
+            _ALLOWED_ROOT_TEXT_RULE,
+            id="newline-in-the-root",
+        ),
+        pytest.param(
+            "/var/log/app.log",
+            "/var/log\x7f",
+            "allowed_root",
+            _ALLOWED_ROOT_TEXT_RULE,
+            id="del-in-the-root",
+        ),
     ],
 )
-def test_a_log_source_refuses_a_nul_byte(path: str, allowed_root: str) -> None:
+def test_a_log_source_refuses_a_path_or_root_carrying_a_control_character(
+    path: str, allowed_root: str, field: str, rule: str
+) -> None:
+    """``log_sources.path`` and ``log_sources.allowed_root`` are UTF-8 ``text`` columns.
+
+    Both are stored verbatim and travel on to the agent's ``config.sync`` frame, so a NUL
+    byte the driver refuses — and the C0 controls and DEL the database would store and the
+    dashboard would then render — are refused at the boundary, at the member the body named.
+    """
     with pytest.raises(ValidationError) as excinfo:
         LogSourceCreate(name="app", path=path, allowed_root=allowed_root)
 
-    assert _errors(excinfo) == [("value_error", (), f"Value error, {_NUL_BYTE_RULE}")]
+    assert _errors(excinfo) == [("value_error", (field,), f"Value error, {rule}")]
+
+
+@pytest.mark.parametrize(
+    ("path", "allowed_root", "field", "rule"),
+    [
+        pytest.param(
+            "/var/log/app\ud800.log",
+            "/var/log",
+            "path",
+            _LOG_PATH_TEXT_RULE,
+            id="surrogate-in-the-path",
+        ),
+        pytest.param(
+            "/var/log/app.log",
+            "/var/log\ud800",
+            "allowed_root",
+            _ALLOWED_ROOT_TEXT_RULE,
+            id="surrogate-in-the-root",
+        ),
+    ],
+)
+def test_a_log_source_refuses_an_unpaired_surrogate_in_its_path_or_root(
+    path: str, allowed_root: str, field: str, rule: str
+) -> None:
+    """A lone surrogate is not UTF-8 text, and an unconstrained ``str`` field accepts it.
+
+    Neither member carries a length bound, so pydantic's own string check does not run: the
+    character rule is what refuses a value no ``text`` column could hold, at the member named.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        LogSourceCreate(name="app", path=path, allowed_root=allowed_root)
+
+    assert _errors(excinfo) == [("value_error", (field,), f"Value error, {rule}")]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param("/var/log/my app.log", id="space"),
+        pytest.param("/var/log/café.log", id="accented-latin"),
+        pytest.param("/var/log/東京.log", id="cjk"),
+        pytest.param("/var/log/deployed 🚀.log", id="astral-emoji"),
+    ],
+)
+def test_a_log_source_accepts_a_path_of_printable_text(path: str) -> None:
+    """The character rule refuses controls only: a path's spaces and any script pass."""
+    source = LogSourceCreate(name="app", path=path, allowed_root="/var/log")
+
+    assert source.path == path
+    assert source.allowed_root == "/var/log"
+
+
+def test_a_refused_log_path_message_never_echoes_the_rejected_value() -> None:
+    """A path can itself carry a secret-shaped string, and the message reaches the log."""
+    with pytest.raises(ValidationError) as excinfo:
+        LogSourceCreate(name="app", path="/var/log/hunter2\x07.log", allowed_root="/var/log")
+
+    messages = [error["msg"] for error in excinfo.value.errors()]
+
+    assert messages == [f"Value error, {_LOG_PATH_TEXT_RULE}"]
+    assert all("hunter2" not in message for message in messages)
 
 
 @pytest.mark.parametrize(
@@ -1072,11 +1179,35 @@ def test_a_log_source_update_requires_an_absolute_path(path: str) -> None:
     assert _errors(excinfo) == [("value_error", (), f"Value error, {_LOG_PATH_ABSOLUTE_RULE}")]
 
 
-def test_a_log_source_update_refuses_a_nul_byte() -> None:
-    with pytest.raises(ValidationError) as excinfo:
-        LogSourceUpdate(path="/var/log/app\x00.log")
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param("/var/log/app\x00.log", id="nul-byte"),
+        pytest.param("/var/log/app\x07.log", id="bell"),
+        pytest.param("/var/log/app\n.log", id="newline"),
+        pytest.param("/var/log/app\x7f.log", id="del"),
+        pytest.param("/var/log/app\ud800.log", id="lone-surrogate"),
+    ],
+)
+def test_a_log_source_update_refuses_a_replacement_path_carrying_a_control_character(
+    path: str,
+) -> None:
+    """A replacement path is written verbatim into ``log_sources.path``, so the rule still holds.
 
-    assert _errors(excinfo) == [("value_error", (), f"Value error, {_NUL_BYTE_RULE}")]
+    ``PATCH`` carries no ``allowed_root``, so the model judges the path's shape alone; the
+    character rule is part of that shape and answers at the ``path`` member the body named.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        LogSourceUpdate(path=path)
+
+    assert _errors(excinfo) == [("value_error", ("path",), f"Value error, {_LOG_PATH_TEXT_RULE}")]
+
+
+def test_a_log_source_update_accepts_a_path_of_printable_text() -> None:
+    """The character rule refuses controls only: a path's spaces and any script pass."""
+    update = LogSourceUpdate(path="/var/log/my app café.log")
+
+    assert update.path == "/var/log/my app café.log"
 
 
 def test_a_log_source_row_round_trips_before_the_agent_has_reported_a_size() -> None:

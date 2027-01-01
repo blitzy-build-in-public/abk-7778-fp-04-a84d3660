@@ -147,6 +147,7 @@ import logging
 import os
 import re
 import sys
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -877,13 +878,54 @@ async def db_session(db_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
     ``expire_on_commit=False`` matches ``app.db.session.get_sessionmaker``: services return
     ORM rows after committing, and an expiring commit would make the first attribute read
     attempt a lazy refresh the async engine cannot perform.
+
+    The teardown closes the session through :func:`_close_db_session`, which waits for a
+    transaction still in flight on it to settle: the application shares this session, so a
+    task it left winding down can be committing on it when the fixture finalises.
     """
     factory = async_sessionmaker(bind=db_engine, expire_on_commit=False)
     session = factory()
     try:
         yield session
     finally:
-        await session.close()
+        await _close_db_session(session)
+
+
+#: How long ``db_session``'s teardown gives a transaction still in flight on the session
+#: to settle before the close is attempted once more and allowed to raise. The wait only
+#: happens in the race it exists for — a task the application left winding down is inside
+#: a ``commit()`` — so a teardown that finds the session idle pays nothing.
+_SESSION_CLOSE_SETTLE_SECONDS = 2.0
+
+#: One turn of the event loop between close attempts, long enough for the loop to poll
+#: and dispatch the I/O that completes the commit being unwound.
+_SESSION_CLOSE_SETTLE_TURN_SECONDS = 0.005
+
+
+async def _close_db_session(session: AsyncSession) -> None:
+    """Close the test's session once no transaction on it is still in flight.
+
+    ``app_instance`` points the application's ``session_scope()`` at this one session, so
+    a task the application left winding down — a shutdown step cancelled at its budget, a
+    worker or presence task it gave up on — can still be inside a ``commit()`` when this
+    fixture finalises. SQLAlchemy refuses to close a session whose commit is in progress
+    (``IllegalStateChangeError``), and that commit moves on over later turns of the event
+    loop: the guard rejects the close before changing anything, so yielding to the loop
+    and closing again once the transaction has settled is what makes the teardown
+    deterministic (plan 0.14.2).
+
+    The wait is bounded, and it hides nothing: a session whose transaction never settles
+    is closed anyway after the deadline and the close raises whatever state is left.
+    """
+    deadline = time.monotonic() + _SESSION_CLOSE_SETTLE_SECONDS
+    while True:
+        try:
+            await session.close()
+            return
+        except sa.exc.IllegalStateChangeError:
+            if time.monotonic() >= deadline:
+                raise
+            await asyncio.sleep(_SESSION_CLOSE_SETTLE_TURN_SECONDS)
 
 
 def _truncate_statement() -> sa.TextClause:

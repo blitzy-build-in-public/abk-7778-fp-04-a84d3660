@@ -1603,16 +1603,21 @@ func (s *scriptedSeam) assertDrained(t *testing.T) {
 // TestDeployRunIsDrivenEntirelyThroughTheExecSeam proves the process boundary
 // covers a whole run: with a boundary that answers from a table, a branch-head
 // deploy resolves its commits, fetches, resets and restarts with no git binary,
-// no remote and no repository on disk. The two git look-ups whose output the run
-// parses — rev-parse and ls-remote — reach the boundary like the streaming
-// commands do, which is what lets a test double intercept an entire deployment.
+// no remote and no repository on disk — the configured checkout is an empty
+// directory, which is all plan 0.7.2's existence check asks of it. The two git
+// look-ups whose output the run parses — rev-parse and ls-remote — reach the
+// boundary like the streaming commands do, which is what lets a test double
+// intercept an entire deployment.
 func TestDeployRunIsDrivenEntirelyThroughTheExecSeam(t *testing.T) {
 	const (
 		first  = "1111111111111111111111111111111111111111"
 		second = "2222222222222222222222222222222222222222"
 		tagObj = "3333333333333333333333333333333333333333"
 	)
-	checkout := filepath.Join(t.TempDir(), "no-such-checkout")
+	checkout := filepath.Join(t.TempDir(), "checkout")
+	if err := os.MkdirAll(checkout, 0o755); err != nil {
+		t.Fatalf("mkdir checkout: %v", err)
+	}
 	target := config.DeploymentTarget{
 		ID: "1", RepoPath: checkout, Remote: "origin", Branch: "main",
 		ServiceKind: "compose", ServiceName: "demo",
@@ -1699,10 +1704,15 @@ func TestDeployRunIsDrivenEntirelyThroughTheExecSeam(t *testing.T) {
 		}
 	}
 
-	// Nothing was written: the checkout the run was pointed at still does not
-	// exist, so no command the boundary was handed ran against a filesystem.
-	if _, err := os.Stat(checkout); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("os.Stat(%s) = %v, want a checkout no command created", checkout, err)
+	// Nothing was written: the seam answered every command the run issued, so
+	// the checkout the run was pointed at is still an empty directory with no
+	// repository in it — no git binary was needed and nothing created a `.git`.
+	entries, err := os.ReadDir(checkout)
+	if err != nil {
+		t.Fatalf("read the checkout directory: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("the checkout holds %v, want nothing written by a run the seam answered", entries)
 	}
 }
 
@@ -1717,7 +1727,12 @@ func TestDeployRunSurfacesAFailedLookUpFromTheSeam(t *testing.T) {
 		secret   = "look-up-secret-token"
 		redacted = "https://***@example.invalid/repo.git"
 	)
-	checkout := filepath.Join(t.TempDir(), "no-such-checkout")
+	// The checkout exists as a directory and holds no repository: the run's
+	// existence check passes and the scripted boundary is what answers.
+	checkout := filepath.Join(t.TempDir(), "checkout")
+	if err := os.MkdirAll(checkout, 0o755); err != nil {
+		t.Fatalf("mkdir checkout: %v", err)
+	}
 	target := config.DeploymentTarget{
 		ID: "1", RepoPath: checkout, Remote: "https://alice:" + secret + "@example.invalid/repo.git",
 		Branch: "main", ServiceKind: "compose", ServiceName: "demo",
@@ -1995,11 +2010,14 @@ func TestDeployValidateTargetForRunRefusesATargetThatCannotBeRun(t *testing.T) {
 	}
 }
 
-// TestDeployRunRefusesARepoTargetThatCannotBeUsed checks the run-level result
-// for a target the host cannot use: a relative repository path ends as a failed
-// result with no command run, and a checkout that does not exist ends the same
-// way with the HEAD look-up as the only command, because reading HEAD is how the
-// run finds the checkout unusable.
+// TestDeployRunRefusesARepoTargetThatCannotBeUsed checks the run-level answer
+// for a target the host cannot use: a relative repository path reaches
+// validateTargetForRun and ends as a failed result with no command run, while a
+// checkout that does not exist on this host is refused with
+// repo_path_unavailable before any command — plan 0.7.2 requires repo_path to
+// exist on the host, so the run never hands git a directory that is not there,
+// which is what the failed "no readable HEAD" result used to report after the
+// fact.
 func TestDeployRunRefusesARepoTargetThatCannotBeUsed(t *testing.T) {
 	fx := newFixture(t)
 	rec := newRecorder()
@@ -2024,26 +2042,209 @@ func TestDeployRunRefusesARepoTargetThatCannotBeUsed(t *testing.T) {
 
 	missing := fx.composeTarget()
 	missing.RepoPath = filepath.Join(t.TempDir(), "no-such-checkout")
-	recBefore := rec.calls.Load()
 	result, err = d.Run(context.Background(), missing, DeployRequest{
 		TargetID: "1", RequestID: "missing-path",
 	}, (&sink{}).emit)
+	code, ok := DeployCode(err)
+	if !ok || code != CodeRepoPathUnavailable {
+		t.Fatalf("Run(checkout that does not exist) = %+v, %v, want a %s refusal",
+			result, err, CodeRepoPathUnavailable)
+	}
+	if !strings.Contains(err.Error(), CodeRepoPathUnavailable) {
+		t.Errorf("error text = %q, want it to name %q", err.Error(), CodeRepoPathUnavailable)
+	}
+	if !strings.Contains(err.Error(), missing.RepoPath) {
+		t.Errorf("error text = %q, want it to name the configured repo_path %q", err.Error(), missing.RepoPath)
+	}
+	if result != (DeployResult{}) {
+		t.Errorf("result = %+v, want no result for a refused run", result)
+	}
+	// The refusal comes before any command: nothing is looked up, fetched, reset
+	// or restarted against a path that is not there.
+	assertZeroCalls(t, rec)
+}
+
+// TestRepoPathUnavailableChecksTheHostFilesystem checks the stat the deploy
+// runner applies to a configured checkout (plan 0.7.2): an existing directory is
+// usable, including one a symlink reaches, a path that is missing or that names
+// something other than a directory is not, and a relative or empty path is never
+// stat'ed at all — it would resolve against the agent's own working directory,
+// and validateTargetForRun refuses it on shape.
+func TestRepoPathUnavailableChecksTheHostFilesystem(t *testing.T) {
+	root := t.TempDir()
+	directory := filepath.Join(root, "checkout")
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+		t.Fatalf("mkdir checkout: %v", err)
+	}
+	file := filepath.Join(root, "not-a-directory")
+	if err := os.WriteFile(file, []byte("not a checkout\n"), 0o600); err != nil {
+		t.Fatalf("write %s: %v", file, err)
+	}
+	link := filepath.Join(root, "checkout-link")
+	if err := os.Symlink(directory, link); err != nil {
+		t.Fatalf("symlink %s: %v", link, err)
+	}
+	dangling := filepath.Join(root, "dangling-link")
+	if err := os.Symlink(filepath.Join(root, "gone"), dangling); err != nil {
+		t.Fatalf("symlink %s: %v", dangling, err)
+	}
+
+	cases := []struct {
+		name     string
+		repoPath string
+		wantErr  bool
+	}{
+		{name: "existing-directory", repoPath: directory},
+		{name: "symlink-to-directory", repoPath: link},
+		{name: "missing-directory", repoPath: filepath.Join(root, "no-such-checkout"), wantErr: true},
+		{name: "dangling-symlink", repoPath: dangling, wantErr: true},
+		{name: "regular-file", repoPath: file, wantErr: true},
+		{name: "directory-named-through-a-file", repoPath: filepath.Join(file, "checkout"), wantErr: true},
+		// Nothing relatives: the run's shape validation refuses these later, as
+		// a failed result rather than a host-filesystem refusal.
+		{name: "relative-path", repoPath: "srv/app"},
+		{name: "relative-path-that-exists", repoPath: "."},
+		{name: "empty-path", repoPath: ""},
+	}
+	for _, tc := range cases {
+		err := repoPathUnavailable(tc.repoPath)
+		if tc.wantErr && err == nil {
+			t.Errorf("repoPathUnavailable(%q) = nil, want a refusal", tc.repoPath)
+			continue
+		}
+		if !tc.wantErr && err != nil {
+			t.Errorf("repoPathUnavailable(%q) = %v, want nil", tc.repoPath, err)
+			continue
+		}
+		if err != nil && !strings.Contains(err.Error(), tc.repoPath) {
+			t.Errorf("repoPathUnavailable(%q) error = %q, want it to name the path", tc.repoPath, err.Error())
+		}
+	}
+}
+
+// TestDeployRefusesARepoPathThatIsNotADirectoryOnTheHost pins the host-side
+// existence half of plan 0.7.2 across both entry points: a configured checkout
+// that is missing, or that exists as a file rather than a directory, is refused
+// with repo_path_unavailable on Run and on Rollback alike, before any command
+// runs, and the refusal names both the code and the path.
+func TestDeployRefusesARepoPathThatIsNotADirectoryOnTheHost(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "not-a-directory")
+	if err := os.WriteFile(file, []byte("not a checkout\n"), 0o600); err != nil {
+		t.Fatalf("write %s: %v", file, err)
+	}
+	cases := []struct {
+		name     string
+		repoPath string
+	}{
+		{name: "missing-directory", repoPath: filepath.Join(root, "no-such-checkout")},
+		{name: "regular-file", repoPath: file},
+	}
+	for _, tc := range cases {
+		for _, kind := range []string{"deploy", "rollback"} {
+			t.Run(tc.name+"/"+kind, func(t *testing.T) {
+				target := config.DeploymentTarget{
+					ID: "1", RepoPath: tc.repoPath, Remote: "origin", Branch: "main",
+					ServiceKind: "compose", ServiceName: "demo",
+					ComposeFile: filepath.Join(tc.repoPath, "docker-compose.yml"),
+				}
+				rec := newRecorder()
+				d := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
+				d.exec = rec.exec
+
+				req := DeployRequest{TargetID: "1", RequestID: "refused-" + tc.name}
+				var (
+					result DeployResult
+					err    error
+				)
+				if kind == "deploy" {
+					result, err = d.Run(context.Background(), target, req, (&sink{}).emit)
+				} else {
+					result, err = d.Rollback(context.Background(), target, strings.Repeat("a", 40), req, (&sink{}).emit)
+				}
+				code, ok := DeployCode(err)
+				if !ok || code != CodeRepoPathUnavailable {
+					t.Fatalf("%s code = %q (%v) with result %+v, want %q", kind, code, ok, result, CodeRepoPathUnavailable)
+				}
+				// The rendered error is what the router logs beside the stream
+				// id, naming the code and the path an administrator has to fix;
+				// the wire carries the code alone.
+				for _, want := range []string{CodeRepoPathUnavailable, tc.repoPath} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("%s error text = %q, want it to name %q", kind, err.Error(), want)
+					}
+				}
+				if result != (DeployResult{}) {
+					t.Errorf("%s result = %+v, want none for a refused run", kind, result)
+				}
+				assertZeroCalls(t, rec)
+			})
+		}
+	}
+}
+
+// TestDeployReachesGitForAnExistingDirectoryThatIsNotARepository checks the
+// other side of the existence check: it asks only whether the configured path is
+// a directory on this host, so an existing directory that is not a git checkout
+// is not refused there. The run proceeds to its HEAD look-up and fails there, as
+// a failed deployment result — which is what the acceptance negative case needs
+// of a target that points at a directory such as /etc.
+func TestDeployReachesGitForAnExistingDirectoryThatIsNotARepository(t *testing.T) {
+	checkout := t.TempDir()
+	target := config.DeploymentTarget{
+		ID: "1", RepoPath: checkout, Remote: "origin", Branch: "main",
+		ServiceKind: "compose", ServiceName: "demo",
+		ComposeFile: filepath.Join(checkout, "docker-compose.yml"),
+	}
+	rec := newRecorder()
+	d := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
+	d.exec = rec.exec
+
+	result, err := d.Run(context.Background(), target, DeployRequest{
+		TargetID: "1", RequestID: "not-a-repository",
+	}, (&sink{}).emit)
 	if err != nil {
-		t.Fatalf("Run(checkout that does not exist) returned a protocol error: %v", err)
+		t.Fatalf("Run returned a protocol error for a directory that is not a repository: %v", err)
 	}
 	if result.Status != "failed" {
-		t.Fatalf("status = %q, want failed", result.Status)
+		t.Fatalf("result = %+v, want failed", result)
 	}
 	if !strings.Contains(result.Error, "no readable HEAD") {
-		t.Errorf("error = %q, want it to name the unreadable checkout", result.Error)
+		t.Errorf("error = %q, want it to name the unreadable HEAD", result.Error)
 	}
-	// The HEAD look-up is how the run discovers the checkout is unusable, so it
-	// is the one command the boundary sees; nothing is fetched, reset or
-	// restarted against a path that is not there.
-	argvs := rec.allArgv()[recBefore:]
-	if len(argvs) != 1 ||
-		!slices.Equal(argvs[0], []string{"git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"}) {
-		t.Errorf("commands run against the missing checkout = %v, want only the HEAD look-up", argvs)
+	// The HEAD look-up is the first thing the run asks of the directory, so the
+	// run reached the process boundary instead of refusing the path.
+	argvs := rec.allArgv()
+	if len(argvs) == 0 || !slices.Equal(argvs[0], []string{"git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"}) {
+		t.Errorf("commands run in the directory = %v, want the HEAD look-up first", argvs)
+	}
+}
+
+// TestDeployRepoPathRefusalLeavesAnExistingCheckoutUntouched proves the refusal
+// costs nothing on the host: the checkout the run points at sits where the
+// operator left it, at the commit the run would have moved it off, and no
+// command reached the process boundary.
+func TestDeployRepoPathRefusalLeavesAnExistingCheckoutUntouched(t *testing.T) {
+	fx := newFixture(t)
+	rec := newRecorder()
+	target := fx.composeTarget()
+	// The path names a directory that is not there; the fixture's checkout sits
+	// elsewhere on the same host at commit 1 while the remote's main is at
+	// commit 2, so a run that proceeded would move HEAD.
+	target.RepoPath = filepath.Join(t.TempDir(), "checkout")
+
+	d := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
+	d.exec = rec.exec
+
+	result, err := d.Run(context.Background(), target, DeployRequest{
+		TargetID: "1", RequestID: "missing-checkout",
+	}, (&sink{}).emit)
+	if code, ok := DeployCode(err); !ok || code != CodeRepoPathUnavailable {
+		t.Fatalf("code = %q (%v) with result %+v, want %q", code, ok, result, CodeRepoPathUnavailable)
+	}
+	assertZeroCalls(t, rec)
+	if got := runGit(t, fx.checkout, "rev-parse", "HEAD"); got != fx.first {
+		t.Errorf("checkout HEAD = %s, want it left at %s", got, fx.first)
 	}
 }
 

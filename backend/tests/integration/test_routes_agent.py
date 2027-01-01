@@ -736,6 +736,45 @@ async def test_a_log_line_the_store_cannot_hold_is_refused_422_and_writes_nothin
     assert await _stored_log_lines(database) == 0
 
 
+async def test_a_log_line_carrying_a_tab_and_an_ansi_escape_is_stored_verbatim(
+    client: httpx.AsyncClient,
+    database: _Database,
+) -> None:
+    """A tab and an ANSI escape are ordinary log content, stored as the file carries them.
+
+    A log line is data, not a single-line name, so the boundary refuses only NUL, DEL and
+    unpaired surrogates, and a tab-separated or ANSI-coloured line is accepted ``202``
+    and reaches ``log_entries.message`` byte for byte, so the stored line still matches
+    the file it was tailed from (HOSTOPS-F01).
+    """
+    tabbed = "2026-05-04T10:15:30Z INFO app qa-batch\tfield2\tfield3"
+    coloured = "2026-05-04T10:15:30Z INFO app qa-esc \x1b[31mred\x1b[0m"
+    payload = _log_batch(database.host_id, database.source_id)
+    payload["lines"] = [
+        {"ts": NOW.isoformat(), "level": "info", "message": tabbed},
+        {"ts": NOW.isoformat(), "level": "info", "message": coloured},
+    ]
+
+    response = await client.request(
+        "POST",
+        "/api/v1/agent/logs",
+        json=payload,
+        headers=agent_headers(database.host_id, database.host_token),
+    )
+
+    assert response.status_code == 202
+    stored = (
+        (
+            await database.session.execute(
+                select(LogEntry.message).where(LogEntry.host_id == database.host_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert sorted(stored) == sorted([tabbed, coloured])
+
+
 # --------------------------------------------------------------------------- channel
 #
 # The control channel is driven through ``run_ws_handler``: the real ``agent_channel``

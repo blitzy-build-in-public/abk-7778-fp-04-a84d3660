@@ -59,12 +59,16 @@ carry (``app.schemas.common.validated_text``), so a value PostgreSQL would
 reject — a NUL byte, a lone surrogate — answers ``422`` naming ``labels`` at
 the boundary rather than a ``500`` from the driver.
 
-A log source's ``name`` is the same kind of free text, written verbatim into
-``log_sources.name``, another PostgreSQL ``text`` column. It is held to the same
-characters (``app.schemas.common.validated_text``) for the same reason: a NUL
-byte the driver refuses answers ``422`` naming ``name`` instead of failing the
-``INSERT`` as a ``500``, and the remaining C0 controls and DEL are refused with
-it because the stored name is rendered back in the dashboard's log-source list.
+A log source's ``name``, ``path`` and ``allowed_root`` are the same kind of free
+text, written verbatim into the ``log_sources`` ``text`` columns. Each is held to
+the same characters (``app.schemas.common.validated_text``) for the same reason: a
+NUL byte the driver refuses — or a lone surrogate no UTF-8 encoding can carry —
+answers ``422`` naming the field instead of failing the ``INSERT`` as a ``500``,
+and the C0 controls other than TAB and ESC, and DEL, are refused with it because
+the stored value is rendered back in the dashboard's log-source list and pushed
+to the agent in a ``config.sync`` frame (plan 0.4.3), where a newline or a
+carriage return rewrites what the operator reads; TAB and ESC pass through the
+shared rule in ``app.schemas.common.validated_text``.
 """
 
 from __future__ import annotations
@@ -135,6 +139,8 @@ _LABEL_COUNT_RULE = "a host may carry at most 32 labels"
 _LOG_SOURCE_NAME_TEXT_RULE = (
     "log source name must not contain control characters or unpaired surrogates"
 )
+_LOG_PATH_TEXT_RULE = "log path must not contain control characters or unpaired surrogates"
+_ALLOWED_ROOT_TEXT_RULE = "allowed_root must not contain control characters or unpaired surrogates"
 _LOG_PATH_ABSOLUTE_RULE = "log path must be an absolute path"
 _ALLOWED_ROOT_ABSOLUTE_RULE = "allowed_root must be an absolute path"
 _TARGET_RULE = "target must not contain whitespace or control characters"
@@ -210,11 +216,12 @@ def _validate_labels(labels: Mapping[str, str]) -> dict[str, str]:
     the column is a PostgreSQL ``text`` and the value is written into it
     verbatim, so a NUL byte the driver refuses (or a lone surrogate no UTF-8
     encoding can carry) is refused here as a ``422`` naming ``labels`` instead
-    of failing the ``INSERT`` as a ``500``. Control characters are refused with
-    them, because a stored label is rendered back to the dashboard and read by
-    the fleet filter, where a newline or an escape sequence rewrites what the
-    reader sees. The order of the rules is fixed: label count, key shape, value
-    length, then the value's characters.
+    of failing the ``INSERT`` as a ``500``. The C0 controls other than TAB and
+    ESC, and DEL, are refused with them, because a stored label is rendered back
+    to the dashboard and read by the fleet filter, where a newline or a carriage
+    return rewrites what the reader sees; TAB and ESC pass through the shared
+    rule in ``app.schemas.common.validated_text``. The order of the rules is
+    fixed: label count, key shape, value length, then the value's characters.
     """
     if len(labels) > _MAX_LABELS:
         raise ValueError(_LABEL_COUNT_RULE)
@@ -588,6 +595,13 @@ class LogSourceCreate(BaseModel):
     (``app.schemas.common.validated_text``): a NUL byte the driver refuses — or a
     lone surrogate no UTF-8 encoding can carry — answers ``422`` naming ``name``
     instead of failing the ``INSERT`` as a ``500``.
+
+    ``path`` and ``allowed_root`` are stored verbatim in
+    ``log_sources.path`` / ``log_sources.allowed_root`` and rendered back in the
+    dashboard and in the agent's ``config.sync`` frame, so they carry the same
+    character rule: the allowlist judges the path's containment alone, and the
+    control characters and unpaired surrogates it accepts would otherwise reach
+    the stored value and the operator's screen.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -602,6 +616,18 @@ class LogSourceCreate(BaseModel):
     def _check_name_text(cls, value: str) -> str:
         """Refuse a name carrying a control character or an unpaired surrogate."""
         return validated_text(value, _LOG_SOURCE_NAME_TEXT_RULE)
+
+    @field_validator("path")
+    @classmethod
+    def _check_path_text(cls, value: str) -> str:
+        """Refuse a path carrying a control character or an unpaired surrogate."""
+        return validated_text(value, _LOG_PATH_TEXT_RULE)
+
+    @field_validator("allowed_root")
+    @classmethod
+    def _check_allowed_root_text(cls, value: str) -> str:
+        """Refuse a root carrying a control character or an unpaired surrogate."""
+        return validated_text(value, _ALLOWED_ROOT_TEXT_RULE)
 
     @model_validator(mode="after")
     def _check_path(self) -> LogSourceCreate:
@@ -622,12 +648,25 @@ class LogSourceUpdate(BaseModel):
     normalised path against it with the same allowlist function before it
     writes, so repointing a source cannot walk it out of the root the
     administrator granted.
+
+    A replacement ``path`` is written verbatim into ``log_sources.path``, so it is
+    held to the characters that column can hold (``app.schemas.common.validated_text``)
+    as the create model holds its path: a control character or an unpaired surrogate
+    answers ``422`` naming ``path`` instead of being stored and rendered back.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool | None = None
     path: str | None = None
+
+    @field_validator("path")
+    @classmethod
+    def _check_path_text(cls, value: str | None) -> str | None:
+        """Refuse a replacement path carrying a control character or an unpaired surrogate."""
+        if value is None:
+            return value
+        return validated_text(value, _LOG_PATH_TEXT_RULE)
 
     @model_validator(mode="after")
     def _check_path(self) -> LogSourceUpdate:

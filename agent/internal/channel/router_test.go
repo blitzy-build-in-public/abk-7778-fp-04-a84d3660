@@ -1632,6 +1632,61 @@ func TestRouterDeployRequiresATargetID(t *testing.T) {
 	}
 }
 
+// A deploy or rollback whose configured checkout is not on this host is refused
+// with repo_path_unavailable (plan 0.7.2), the same way a systemd target on a
+// host without systemctl is: the code travels on stream.error — the only part
+// of a FrameError that reaches the wire — and no command runs. The message
+// stays on the host, where the router logs it beside the stream id, naming the
+// path an administrator has to fix.
+func TestRouterRefusesADeployWhoseCheckoutIsMissing(t *testing.T) {
+	checkout := filepath.Join(t.TempDir(), "no-such-checkout")
+	target := config.DeploymentTarget{
+		ID: "1", RepoPath: checkout, Remote: "origin", Branch: "main",
+		ServiceKind: "compose", ServiceName: "demo",
+		ComposeFile: filepath.Join(checkout, "docker-compose.yml"),
+	}
+	rec := newRecorder()
+	deployer := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
+	deployer.exec = rec.exec
+	logger, logs := captureLogger()
+	h := newHarness(t, RouterOptions{Deployer: deployer, Logger: logger}, "")
+
+	cases := []struct {
+		name     string
+		streamID string
+		payload  string
+	}{
+		{
+			name:     "deploy.run",
+			streamID: "dep-missing-path",
+			payload: `{"op":"deploy.run","target_id":1,"revision":null,` +
+				`"request_id":"req-missing-path"}`,
+		},
+		{
+			name:     "deploy.rollback",
+			streamID: "dep-missing-path-rollback",
+			payload: `{"op":"deploy.rollback","target_id":1,"revision":"` + strings.Repeat("a", 40) + `",` +
+				`"request_id":"req-missing-path-rollback"}`,
+		},
+	}
+	for _, tc := range cases {
+		h.send(Frame{
+			Type:     TypeStreamOpen,
+			StreamID: tc.streamID,
+			Payload:  json.RawMessage(tc.payload),
+		})
+		f := h.nextForStream(tc.streamID)
+		if f.Type != TypeStreamError {
+			t.Fatalf("%s frame = %s, want stream.error", tc.name, f.Type)
+		}
+		if got := errorCode(t, f); got != CodeRepoPathUnavailable {
+			t.Errorf("%s code = %q, want %q", tc.name, got, CodeRepoPathUnavailable)
+		}
+		logs.waitForLine(t, "level=WARN", "stream failed", tc.streamID, "code="+CodeRepoPathUnavailable, checkout)
+	}
+	assertZeroCalls(t, rec)
+}
+
 // ---------------------------------------------------------------------------
 // Deep paths: a real shell and a real deployer
 // ---------------------------------------------------------------------------

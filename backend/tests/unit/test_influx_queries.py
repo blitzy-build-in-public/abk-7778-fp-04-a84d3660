@@ -26,9 +26,10 @@ What the suite pins, and why each pin matters:
 * **The availability reconciliation: one grouped query over a host-id set.** The builder
   filters with ``contains(value: r.host_id, set: [...])`` and groups by ``host_id`` so one
   query answers a whole report, validates every id in the set as a ULID, refuses an empty
-  set, and reads the raw bucket only for a window of at most six hours — the boundary
-  :func:`choose_resolution` draws, far inside the raw bucket's 30-day retention — and the
-  hourly bucket beyond it (plan 0.4.4).
+  set, and reads the hourly bucket at every window width: the plan fixes the derived
+  availability series at a ``count()`` over ``cpu`` at 1 h resolution (plan 0.7.2) and
+  sends SLA availability to the hourly bucket (plan 0.4.4), so the six-hour
+  :data:`RAW_MAX_WINDOW` boundary a chart read draws does not reach it.
 * **The rounding of the two range bounds.** The start is floored to the whole second and the
   stop is rounded up whenever it carries a fraction. Flux's ``range`` stop excludes the
   bound it renders, so a truncated stop drops every sample inside the window's final
@@ -151,9 +152,10 @@ CPU_ONE_HOUR_QUERY = (
     '    |> sort(columns: ["_time"])'
 )
 
-# The availability series over a 3-hour window (raw bucket) and a 90-day window (hourly).
-AVAILABILITY_RAW_QUERY = (
-    'from(bucket: "site_raw")\n'
+# The availability series over a 3-hour window and a 90-day window, both counted on the
+# hourly bucket: the reconciliation reads the hourly rollup whatever the window's width.
+AVAILABILITY_SHORT_WINDOW_QUERY = (
+    'from(bucket: "site_1h")\n'
     "    |> range(start: 2026-03-01T07:00:00Z, stop: 2026-03-01T10:00:00Z)\n"
     '    |> filter(fn: (r) => r._measurement == "cpu"'
     f' and contains(value: r.host_id, set: ["{HOST_ID}"])'
@@ -347,9 +349,14 @@ def test_bucket_for_accepts_a_bucket_name_flux_can_carry(
 def test_no_builder_renders_a_query_from_an_unrenderable_bucket_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Assertion 7: both builders refuse the name before any Flux text is produced."""
+    """Assertion 7: both builders refuse a bad name before any Flux text is produced.
+
+    A chart read refuses the raw bucket's name and the availability count the hourly
+    bucket's, each naming the one variable an operator has to correct.
+    """
     buckets = dict(BUCKETS)
     buckets["raw"] = 'site"raw'
+    buckets["1h"] = 'site"1h'
     _patch_buckets(monkeypatch, buckets)
 
     with pytest.raises(AppError) as metric_error:
@@ -357,11 +364,14 @@ def test_no_builder_renders_a_query_from_an_unrenderable_bucket_name(
     with pytest.raises(AppError) as availability_error:
         availability_query([HOST_ID], NOW - timedelta(hours=1), NOW)
 
-    for error in (metric_error.value, availability_error.value):
+    for error, bucket_key, env_key in (
+        (metric_error.value, "raw", "FLEETVIEW_INFLUX_BUCKET_RAW"),
+        (availability_error.value, "1h", "FLEETVIEW_INFLUX_BUCKET_1H"),
+    ):
         assert error.code is ErrorCode.validation_error
         assert error.status_code == 400
-        assert error.details == {"bucket_key": "raw"}
-        assert "FLEETVIEW_INFLUX_BUCKET_RAW" in error.message
+        assert error.details == {"bucket_key": bucket_key}
+        assert env_key in error.message
 
 
 @pytest.mark.parametrize("resolution", ["", "daily", "RAW", "30s", "5M"])
@@ -813,16 +823,32 @@ def test_metric_query_refuses_an_empty_inverted_or_too_wide_window(
     assert error.details == details
 
 
+@pytest.mark.parametrize(
+    ("start", "stop", "expected"),
+    [
+        pytest.param(
+            NOW - timedelta(hours=3), NOW, AVAILABILITY_SHORT_WINDOW_QUERY, id="three-hours"
+        ),
+        pytest.param(NOW - timedelta(days=90), NOW, AVAILABILITY_ONE_HOUR_QUERY, id="ninety-days"),
+    ],
+)
 def test_availability_query_renders_the_hourly_count_pipeline(
     monkeypatch: pytest.MonkeyPatch,
+    start: datetime,
+    stop: datetime,
+    expected: str,
 ) -> None:
-    """Assertion 8: the reconciliation series is an hourly count of usage_idle samples."""
+    """Assertion 8: the reconciliation series is an hourly count of usage_idle samples.
+
+    A short window and a long one render the same pipeline over the hourly bucket, byte
+    for byte: only the range literals differ.
+    """
     _patch_buckets(monkeypatch, BUCKETS)
 
-    rendered = availability_query([HOST_ID], NOW - timedelta(hours=3), NOW)
+    rendered = availability_query([HOST_ID], start, stop)
 
-    assert rendered == AVAILABILITY_RAW_QUERY
-    assert rendered.splitlines()[0] == f'from(bucket: "{BUCKETS["raw"]}")'
+    assert rendered == expected
+    assert rendered.splitlines()[0] == f'from(bucket: "{BUCKETS["1h"]}")'
     assert "aggregateWindow(every: 1h, fn: count, createEmpty: false)" in rendered
     assert 'r._field == "usage_idle"' in rendered
     assert 'keep(columns: ["host_id", "_time", "_value"])' in rendered
@@ -855,34 +881,20 @@ def test_availability_query_groups_a_host_id_set_into_one_query(
     assert rendered.splitlines()[-1] == '    |> sort(columns: ["_time"])'
 
 
-def test_availability_query_renders_the_hourly_bucket_pipeline_beyond_six_hours(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Assertion 8: past six hours the count reads the hourly bucket, byte for byte."""
-    _patch_buckets(monkeypatch, BUCKETS)
-
-    rendered = availability_query([HOST_ID], NOW - timedelta(days=90), NOW)
-
-    assert rendered == AVAILABILITY_ONE_HOUR_QUERY
-    assert rendered.splitlines()[0] == f'from(bucket: "{BUCKETS["1h"]}")'
-
-
 @pytest.mark.parametrize(
-    ("start", "stop", "bucket_key", "range_line"),
+    ("start", "stop", "range_line"),
     [
         pytest.param(
             datetime(2026, 3, 1, 7, 0, 0, 500_000, tzinfo=UTC),
             datetime(2026, 3, 1, 10, 0, 0, 900_000, tzinfo=UTC),
-            "raw",
             "    |> range(start: 2026-03-01T07:00:00Z, stop: 2026-03-01T10:00:01Z)",
-            id="raw-bucket",
+            id="short-window",
         ),
         pytest.param(
             datetime(2025, 12, 1, 10, 0, 0, 500_000, tzinfo=UTC),
             datetime(2026, 3, 1, 10, 0, 0, 900_000, tzinfo=UTC),
-            "1h",
             "    |> range(start: 2025-12-01T10:00:00Z, stop: 2026-03-01T10:00:01Z)",
-            id="hourly-bucket",
+            id="long-window",
         ),
     ],
 )
@@ -890,43 +902,50 @@ def test_availability_query_rounds_a_sub_second_window_outward(
     monkeypatch: pytest.MonkeyPatch,
     start: datetime,
     stop: datetime,
-    bucket_key: str,
     range_line: str,
 ) -> None:
     """Assertion 8: the reconciliation series rounds its bounds as a chart query does.
 
     The last hour of the window is counted from the stop rounded up, so a sample in the
-    window's final partial second still contributes to its hourly count.
+    window's final partial second still contributes to its hourly count. Both windows are
+    counted on the hourly bucket.
     """
     _patch_buckets(monkeypatch, BUCKETS)
 
     rendered = availability_query([HOST_ID], start, stop)
 
-    assert rendered.splitlines()[0] == f'from(bucket: "{BUCKETS[bucket_key]}")'
+    assert rendered.splitlines()[0] == f'from(bucket: "{BUCKETS["1h"]}")'
     assert range_line in rendered.splitlines()
 
 
 @pytest.mark.parametrize(
-    ("width", "bucket_key"),
+    "width",
     [
-        pytest.param(timedelta(hours=1), "raw", id="one-hour"),
-        pytest.param(timedelta(hours=6), "raw", id="exactly-six-hours"),
-        pytest.param(timedelta(hours=6, seconds=1), "1h", id="six-hours-one-second"),
-        pytest.param(timedelta(hours=24), "1h", id="twenty-four-hours"),
-        pytest.param(timedelta(days=30), "1h", id="thirty-days"),
-        pytest.param(timedelta(days=400), "1h", id="four-hundred-days"),
-        pytest.param(timedelta(days=730), "1h", id="exactly-730-days"),
+        pytest.param(timedelta(hours=1), id="one-hour"),
+        pytest.param(timedelta(hours=6), id="exactly-six-hours"),
+        pytest.param(timedelta(hours=6, seconds=1), id="six-hours-one-second"),
+        pytest.param(timedelta(hours=24), id="twenty-four-hours"),
+        pytest.param(timedelta(days=30), id="thirty-days"),
+        pytest.param(timedelta(days=400), id="four-hundred-days"),
+        pytest.param(timedelta(days=730), id="exactly-730-days"),
     ],
 )
-def test_availability_query_picks_the_bucket_from_the_window_width(
-    monkeypatch: pytest.MonkeyPatch, width: timedelta, bucket_key: str
+def test_availability_query_reads_the_hourly_bucket_at_every_window_width(
+    monkeypatch: pytest.MonkeyPatch, width: timedelta
 ) -> None:
-    """Assertion 8: the switch is the six-hour mark — raw at 6 h, hourly past it."""
+    """Assertion 8: the count reads the hourly bucket at every width (plan 0.4.6, 0.7.2).
+
+    The six-hour mark switches a chart read's bucket, never the reconciliation's: counting
+    raw samples for a short window would read the same hour about 120 times beside the one
+    the hourly bucket reports for a long one.
+    """
     _patch_buckets(monkeypatch, BUCKETS)
 
     rendered = availability_query([HOST_ID], NOW - width, NOW)
 
-    assert rendered.splitlines()[0] == f'from(bucket: "{BUCKETS[bucket_key]}")'
+    assert rendered.splitlines()[0] == f'from(bucket: "{BUCKETS["1h"]}")'
+    assert BUCKETS["raw"] not in rendered
+    assert BUCKETS["5m"] not in rendered
 
 
 @pytest.mark.parametrize(

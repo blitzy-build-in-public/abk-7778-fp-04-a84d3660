@@ -51,6 +51,13 @@ const (
 	// failure leaves the checkout untouched.
 	CodeSystemdUnavailable = "systemd_unavailable"
 
+	// CodeRepoPathUnavailable answers a target whose configured checkout is not
+	// a directory on this host. Plan 0.7.2 requires repo_path to exist on the
+	// host, and plan 0.4.3 keeps the check here because the control plane
+	// cannot see a host filesystem. The refusal happens before any git work,
+	// so the checkout is left untouched.
+	CodeRepoPathUnavailable = "repo_path_unavailable"
+
 	// CodeDeployFailed answers a run that started and could not finish — a git
 	// command that failed, a restart that failed, a target that no longer
 	// exists. The control plane records it as a failed deployment.
@@ -239,10 +246,11 @@ func (d *Deployer) Lookup(targetID string) (config.DeploymentTarget, bool) {
 // or the named revision.
 //
 // The returned error is a *DeployError for a refusal that kept the run from
-// starting (busy, invalid request or revision, systemd_unavailable) — the router
-// answers those with stream.error. A run that started and failed returns a
-// failed DeployResult with a nil error, because a failed deployment is a result
-// the operator reads rather than a protocol error.
+// starting (busy, invalid request or revision, systemd_unavailable,
+// repo_path_unavailable) — the router answers those with stream.error. A run
+// that started and failed returns a failed DeployResult with a nil error,
+// because a failed deployment is a result the operator reads rather than a
+// protocol error.
 func (d *Deployer) Run(
 	ctx context.Context,
 	target config.DeploymentTarget,
@@ -307,6 +315,17 @@ func (d *Deployer) run(
 			Code: CodeSystemdUnavailable,
 			Message: "this host has no systemctl, so a systemd service target cannot be restarted; " +
 				"configure a compose target instead",
+		}
+	}
+
+	// Plan 0.7.2 requires the configured checkout to exist on the host, and
+	// plan 0.4.3 puts the check here: the control plane cannot see a host
+	// filesystem. A repo_path this host cannot use is refused before any git
+	// work, so git is never handed a directory that is not there.
+	if err := repoPathUnavailable(target.RepoPath); err != nil {
+		return DeployResult{}, &DeployError{
+			Code:    CodeRepoPathUnavailable,
+			Message: err.Error(),
 		}
 	}
 
@@ -883,6 +902,28 @@ func validateTargetForRun(target config.DeploymentTarget) error {
 	case "systemd", "compose":
 	default:
 		return fmt.Errorf("service_kind %q is neither systemd nor compose", target.ServiceKind)
+	}
+	return nil
+}
+
+// repoPathUnavailable reports why the target's configured checkout cannot be
+// deployed from this host, or nil when it can. Plan 0.7.2 requires
+// deployment_targets.repo_path to exist on the host, and plan 0.4.3 keeps the
+// check on the host, in the deploy runner, because the control plane cannot see
+// a host filesystem. Only an absolute path is stat'ed: a relative one would
+// resolve against this process's own working directory, and validateTargetForRun
+// still refuses it as a failed result. os.Stat follows symlinks, which is what a
+// checkout reached through one needs.
+func repoPathUnavailable(repoPath string) error {
+	if !filepath.IsAbs(repoPath) {
+		return nil
+	}
+	info, err := os.Stat(repoPath)
+	if err != nil {
+		return fmt.Errorf("repo_path %q is not reachable on this host: %w", repoPath, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("repo_path %q is not a directory on this host (mode %s)", repoPath, info.Mode())
 	}
 	return nil
 }

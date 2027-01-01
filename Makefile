@@ -126,6 +126,11 @@ seed: $(ENV_FILE)
 # signals from this host, which is what the suite dials: a container that is
 # healthy inside the network but unpublished still fails a run.
 #
+# The service check reads stopped containers too (`compose ps -a`), so a service
+# that exists but is not running is named with its own state — `mailpit[exited]`
+# — rather than reported as absent; `no container` means compose holds no
+# container for that service at all.
+#
 # tests/e2e drives a composed stack that is already running, so it needs both
 # the stack and a Docker daemon. Where a runner has no daemon the suite is
 # excluded by marker, `-m "not e2e"`, which is what the agent, backend and
@@ -150,12 +155,12 @@ verify: $(ENV_FILE)
 	  esac; \
 	  not_ready=""; \
 	  for svc in $(SERVICES); do \
-	    state=$$($(COMPOSE_CMD) ps --format '{{.State}} {{.Health}}' "$$svc" 2>&1) || { \
-	      echo "verify: '$(COMPOSE_CMD) ps' failed while checking service '$$svc':" >&2; \
+	    state=$$($(COMPOSE_CMD) ps -a --format '{{.State}} {{.Health}}' "$$svc" 2>&1) || { \
+	      echo "verify: '$(COMPOSE_CMD) ps -a' failed while checking service '$$svc':" >&2; \
 	      echo "$$state" >&2; \
 	      exit 1; \
 	    }; \
-	    state=$$(printf '%s\n' "$$state" | head -n 1); \
+	    state=$$(printf '%s\n' "$$state" | head -n 1 | sed -e 's/[[:space:]]*$$//'); \
 	    if [ "$$state" != "running healthy" ]; then \
 	      not_ready="$$not_ready $$svc[$${state:-no container}]"; \
 	    fi; \

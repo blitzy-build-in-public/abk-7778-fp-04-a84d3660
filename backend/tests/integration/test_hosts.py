@@ -804,6 +804,81 @@ async def test_a_log_path_must_be_absolute_and_inside_its_allowed_root(
     assert listed.json() == []
 
 
+async def test_a_log_source_path_carrying_a_control_character_is_refused_naming_the_field(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    make_host: Any,
+) -> None:
+    """A control character is refused under the member that carried it, and nothing is stored.
+
+    ``log_sources.path`` and ``log_sources.allowed_root`` are stored verbatim and pushed to the
+    agent, so a NUL byte the driver refuses — and the other C0 controls the database would hold
+    and the dashboard would then render — answer ``422`` under ``details["fields"]`` keyed by
+    the member the body named, instead of being stored.
+    """
+    host, _token = await make_host(name="control-char-source-host")
+    cases = (
+        (
+            "bell-in-the-path",
+            {"name": "bell", "path": f"{LOG_ROOT}/a\x07.log", "allowed_root": LOG_ROOT},
+            "path",
+        ),
+        (
+            "newline-in-the-root",
+            {"name": "newline", "path": LOG_PATH, "allowed_root": f"{LOG_ROOT}\n"},
+            "allowed_root",
+        ),
+        (
+            "nul-in-the-path",
+            {"name": "nul", "path": f"{LOG_ROOT}/a\x00.log", "allowed_root": LOG_ROOT},
+            "path",
+        ),
+    )
+    for label, body, field in cases:
+        response = await client.post(
+            f"{HOSTS}/{host.id}/log-sources",
+            json=body,
+            headers=admin_headers,
+        )
+        error = _assert_error_envelope(response, 422, "validation_error")
+        assert set(error["details"]["fields"]) == {field}, label
+        assert "must not contain control characters" in error["details"]["fields"][field], label
+        assert "\\u0007" not in response.text and "\\u0000" not in response.text, label
+
+    listed = await client.get(f"{HOSTS}/{host.id}/log-sources", headers=admin_headers)
+    assert listed.status_code == 200
+    assert listed.json() == []
+
+
+async def test_a_log_source_patch_path_carrying_a_control_character_is_refused(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    make_host: Any,
+) -> None:
+    """Repointing a source obeys the same character rule, and the stored path is untouched."""
+    host, _token = await make_host(name="control-char-patch-host")
+    created = await client.post(
+        f"{HOSTS}/{host.id}/log-sources",
+        json={"name": "app", "path": LOG_PATH, "allowed_root": LOG_ROOT},
+        headers=admin_headers,
+    )
+    assert created.status_code == 201, created.text
+    source_id = created.json()["source"]["id"]
+
+    refused = await client.patch(
+        f"{HOSTS}/{host.id}/log-sources/{source_id}",
+        json={"path": f"{LOG_ROOT}/a\x07b.log"},
+        headers=admin_headers,
+    )
+    error = _assert_error_envelope(refused, 422, "validation_error")
+    assert set(error["details"]["fields"]) == {"path"}
+    assert "must not contain control characters" in error["details"]["fields"]["path"]
+
+    listed = await client.get(f"{HOSTS}/{host.id}/log-sources", headers=admin_headers)
+    assert listed.status_code == 200
+    assert [source["path"] for source in listed.json()] == [LOG_PATH]
+
+
 async def test_each_host_config_write_pushes_one_config_sync_frame(
     client: httpx.AsyncClient,
     admin_headers: dict[str, str],

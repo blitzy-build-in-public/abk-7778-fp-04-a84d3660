@@ -2279,6 +2279,145 @@ async def test_update_rule_sets_and_clears_the_channel_configuration() -> None:
     assert fresh.channel_config == {"recipients": ["ops@example.com"]}
 
 
+# ------------------------------------------------------ a rule stored before the text rule
+
+
+@pytest.mark.parametrize(
+    ("stored", "judged"),
+    [
+        pytest.param("nginx.service", "nginx.service", id="storable-text-unchanged"),
+        pytest.param("", "", id="storable-empty-text-unchanged"),
+        pytest.param("on call: ops@example.com", "on call: ops@example.com", id="spaces-kept"),
+        pytest.param(90.0, 90.0, id="non-string-number-unchanged"),
+        pytest.param(None, None, id="non-string-none-unchanged"),
+        pytest.param(["email"], ["email"], id="non-string-list-unchanged"),
+        pytest.param("ngi\x07nx", "x", id="refused-bell-becomes-a-word"),
+        pytest.param("cpu\x7f", "x", id="refused-del-becomes-a-word"),
+        pytest.param("a\ud800b", "x", id="refused-lone-surrogate-becomes-a-word"),
+        pytest.param("\n", "", id="refused-blank-stays-blank"),
+        pytest.param("\t \r", "", id="refused-whitespace-stays-blank"),
+        pytest.param("\x1c", "", id="refused-separator-whitespace-stays-blank"),
+    ],
+)
+def test_the_merged_rule_judges_a_refused_stored_text_only_for_its_blankness(
+    stored: object, judged: object
+) -> None:
+    """A stored value's characters are not re-judged; its blankness is.
+
+    The stand-in a refused stored string becomes keeps the one property the cross-field
+    checks read: whether an ``absent`` rule's target is blank (plan 0.7.2). Everything else
+    — a string the character rule accepts, and every member that is not a string at all —
+    reaches the create body as it stands.
+    """
+    assert alerting._stored_text_stand_in(stored) == judged
+
+
+async def test_update_rule_accepts_an_edit_on_a_rule_whose_stored_name_is_legacy() -> None:
+    """A name saved before the character rule landed does not block a threshold edit.
+
+    The rule keeps the name it was saved with: the patch named only ``threshold``, and
+    silently rewriting the operator's stored text would be an edit nobody asked for.
+    """
+    rule = _rule(name="High\x07 CPU")
+    session = _Session(objects=[rule])
+
+    updated = await alerting.update_rule(session, RULE_ID, AlertRuleUpdate(threshold=80.0))
+
+    assert updated.threshold == 80.0
+    assert updated.name == "High\x07 CPU"
+    assert rule.name == "High\x07 CPU"
+    assert session.flushes == 1
+
+
+async def test_update_rule_accepts_an_edit_on_an_absent_rule_with_a_legacy_target() -> None:
+    """A legacy absent-rule target is still a target: the rule stays editable.
+
+    The stand-in the merged validation sees is non-blank, which is all the absent-rule check
+    reads, so the patch of the breach count succeeds and the stored target is left alone.
+    """
+    rule = _rule(
+        metric="process.present",
+        comparison="absent",
+        threshold=None,
+        unit="",
+        target="ngi\x07nx.service",
+    )
+    session = _Session(objects=[rule])
+
+    updated = await alerting.update_rule(session, RULE_ID, AlertRuleUpdate(consecutive_breaches=3))
+
+    assert updated.consecutive_breaches == 3
+    assert updated.target == "ngi\x07nx.service"
+    assert rule.target == "ngi\x07nx.service"
+    assert session.flushes == 1
+
+
+async def test_update_rule_still_refuses_a_violation_behind_a_legacy_stored_name() -> None:
+    """The legacy text does not weaken the merged-rule checks the patch itself trips.
+
+    The row itself is a state a create would refuse — the email channel with no recipients —
+    so any patch that leaves it in that state is refused 422 with the refused field named,
+    and nothing is written.
+    """
+    rule = _rule(name="High\x07 CPU", channels=["email"], channel_config=None)
+    session = _Session(objects=[rule])
+
+    with pytest.raises(AppError) as excinfo:
+        await alerting.update_rule(session, RULE_ID, AlertRuleUpdate(severity="warning"))
+
+    assert (excinfo.value.code, excinfo.value.status_code) == (ErrorCode.validation_error, 422)
+    assert set(excinfo.value.details["fields"]) == {"body"}
+    assert "channel_config.recipients" in excinfo.value.details["fields"]["body"]
+    assert rule.severity == "critical"
+    assert session.flushes == 0
+
+
+async def test_update_rule_refuses_an_absent_rule_whose_legacy_target_is_blank() -> None:
+    """A target that is nothing but a control character is still a blank target.
+
+    The stand-in keeps the blankness a create body refuses, so an ``absent`` rule stored
+    with such a target is refused 422 until the patch supplies a real one.
+    """
+    rule = _rule(
+        metric="process.present", comparison="absent", threshold=None, unit="", target="\x1c"
+    )
+    session = _Session(objects=[rule])
+
+    with pytest.raises(AppError) as excinfo:
+        await alerting.update_rule(session, RULE_ID, AlertRuleUpdate(severity="warning"))
+
+    assert (excinfo.value.code, excinfo.value.status_code) == (ErrorCode.validation_error, 422)
+    assert set(excinfo.value.details["fields"]) == {"body"}
+    assert "target is required" in excinfo.value.details["fields"]["body"]
+    assert rule.severity == "critical"
+    assert session.flushes == 0
+
+
+async def test_update_rule_judges_a_target_the_patch_itself_supplies() -> None:
+    """A supplied value is judged as the request sent it, never as a stand-in.
+
+    The rule's stored target carries a control character, but the patch replaces it: the
+    merged rule is then judged on the storable value the request supplied, which an
+    ``absent`` rule needs to be non-blank.
+    """
+    rule = _rule(
+        metric="process.present",
+        comparison="absent",
+        threshold=None,
+        unit="",
+        target="ngi\x07nx.service",
+    )
+    session = _Session(objects=[rule])
+
+    with pytest.raises(AppError) as excinfo:
+        await alerting.update_rule(session, RULE_ID, AlertRuleUpdate(target="   "))
+
+    assert excinfo.value.status_code == 422
+    assert set(excinfo.value.details["fields"]) == {"body"}
+    assert rule.target == "ngi\x07nx.service"
+    assert session.flushes == 0
+
+
 def _host_down_rule(**overrides: Any) -> AlertRule:
     """The system-owned ``host.alive`` rule as ``get_or_create_host_down_rule`` creates it."""
     values: dict[str, Any] = {

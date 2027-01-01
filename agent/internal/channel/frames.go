@@ -202,9 +202,9 @@ const (
 // Handler files add their own stable codes beside the Code* set above:
 // runtime_unavailable, unknown_container, invalid_reference and daemon_error
 // in docker.go; unknown_source and path_not_allowed in logs.go;
-// systemd_unavailable and deploy_failed in deploy.go; pty_unavailable and
-// pty_limit in pty.go. A code is never a free-form message — a failure with no
-// stable code of its own is CodeInternal.
+// repo_path_unavailable, systemd_unavailable and deploy_failed in deploy.go;
+// pty_unavailable and pty_limit in pty.go. A code is never a free-form message
+// — a failure with no stable code of its own is CodeInternal.
 
 // Encode serialises a frame for the wire.
 func Encode(f Frame) ([]byte, error) {

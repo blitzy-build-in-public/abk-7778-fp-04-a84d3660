@@ -10,13 +10,14 @@ module nor the route that calls it accepts a step, a bucket or a window
 override: :func:`choose_resolution` takes a window and returns the bucket, and
 :func:`metric_query` takes that bucket as the resolution it renders.
 
-The availability reconciliation (:func:`availability_query`) draws the same raw
-boundary: a window of at most six hours (:data:`RAW_MAX_WINDOW`) is counted on
-the raw bucket and anything wider on the hourly bucket, where the plan's SLA and
-long-range availability reads land (plan 0.4.4). Six hours sits far inside the
-raw bucket's 30-day retention, so the oldest hours of a long window are never
-asked of a bucket the store is already dropping, and reusing the one boundary
-:func:`choose_resolution` sets is what keeps the two from disagreeing.
+The availability reconciliation (:func:`availability_query`) reads the hourly
+rollup bucket for every window, whatever its width: the plan fixes the derived
+availability series at a ``count()`` over ``cpu`` at 1h resolution (plan 0.7.2)
+and sends SLA and long-range availability reads to the hourly bucket, whose
+730-day retention is this read's ceiling (plan 0.4.4). Each stored hourly point
+is itself an hourly mean, so the count is 1 for an hour that has data, and a
+silent hour produces no record at all rather than a zero. The six-hour
+:data:`RAW_MAX_WINDOW` boundary below belongs to chart reads alone.
 
 A rollup read returns its bucket's stored points as stored. Both rollup buckets
 are filled by the Flux tasks in ``app.influx.tasks``, which write one
@@ -31,8 +32,8 @@ rarely on the grid, would cut the newest window short and relabel that point to
 the stop the caller named. The rollup bucket already answers at the resolution
 the rule chose, so :func:`metric_query` ranges, filters, keeps and sorts its
 points and aggregates nothing; only the availability count
-(:func:`availability_query`) aggregates, because it counts the samples of an
-hour itself.
+(:func:`availability_query`) aggregates, reducing the hourly bucket's stored
+points to one count per hour for the reconciliation figure.
 
 The module is pure: it performs no I/O, opens no client, starts no query and
 touches no session. ``app.influx.client`` runs the strings built here. It
@@ -150,9 +151,10 @@ _VALUE_COLUMN: Final[str] = "_value"
 _FIELD_COLUMN: Final[str] = "_field"
 _BASE_COLUMNS: Final[tuple[str, ...]] = (_TIME_COLUMN, _VALUE_COLUMN, _FIELD_COLUMN)
 
-# One hour of cpu samples counted for the availability reconciliation, in both
-# buckets: on the raw bucket the count is the number of samples in the hour, on
-# the hourly bucket each point is itself an hourly mean.
+# One hour of the cpu series counted for the availability reconciliation, read
+# from the hourly rollup bucket: each stored point there is itself an hourly
+# mean, so the count is 1 for an hour that has data and a silent hour produces
+# no record at all.
 _AVAILABILITY_WINDOW: Final[str] = "1h"
 
 # The relative forms a caller may send as `from` (plan 0.7.3): a negative offset
@@ -475,15 +477,14 @@ def availability_query(host_ids: Sequence[str], start: datetime, stop: datetime)
     hourly count belongs to and a fleet-wide report costs one store query
     however many hosts it covers.
 
-    A window of at most :data:`RAW_MAX_WINDOW` (six hours) is counted on the raw
-    bucket, where each point is the number of samples in that hour — about 120
-    at a 30-second cadence — and a wider window is counted on the hourly bucket,
-    where each point is itself an hourly mean, so a count of 1 means the hour has
-    data. The plan's SLA and long-range availability reads are expected on the
-    hourly bucket (plan 0.4.4); capping the raw path at six hours — the boundary
-    :func:`choose_resolution` already draws — keeps the read far inside the raw
-    bucket's 30-day retention, so the oldest hours of a long window cannot be
-    missing from the count while the store is dropping them.
+    The query reads the hourly rollup bucket whatever width the window has: the
+    plan fixes the derived availability series at a ``count()`` over ``cpu`` at
+    1h resolution (plan 0.7.2) and sends SLA and long-range availability reads
+    to the hourly bucket, whose 730-day retention is also this read's ceiling
+    (plan 0.4.4). Every stored point there is itself an hourly mean, so the count
+    is 1 for an hour the host reported in, and the same hour reads the same at
+    any width — :data:`RAW_MAX_WINDOW` is a chart boundary
+    (:func:`choose_resolution`) and does not apply to this read.
 
     ``count()`` rather than ``mean()`` is the point of the query: an hour the
     host was silent produces a missing point, never a zero, so a gap in
@@ -508,8 +509,12 @@ def availability_query(host_ids: Sequence[str], start: datetime, stop: datetime)
     validated_hosts = tuple(_validated_host_id(host_id) for host_id in host_ids)
     begin = _as_utc(start)
     end = _as_utc(stop)
-    span = _check_window(begin, end)
-    resolution = Resolution.raw if span <= RAW_MAX_WINDOW else Resolution.one_hour
+    _check_window(begin, end)
+    # The reconciliation count always reads the hourly rollup bucket, whatever width the
+    # window has: the plan fixes the derived availability series at a count() over cpu at
+    # 1h resolution (plan 0.7.2) and sends SLA availability to the hourly bucket (plan
+    # 0.4.4). RAW_MAX_WINDOW bounds a chart read only, never this one.
+    resolution = Resolution.one_hour
     condition = (
         f'r._measurement == "{_CPU_FAMILY}"'
         f" and contains(value: r.{_HOST_ID_COLUMN}, set: {_flux_string_list(validated_hosts)})"

@@ -93,7 +93,7 @@ from typing import Any, Final
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, Query, Response
 from pydantic import ValidationError
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -417,7 +417,7 @@ def _validated_log_path(path: str, allowed_root: str) -> str:
         ) from error
 
 
-async def _get_host(session: AsyncSession, host_id: str) -> Host:
+async def _get_host(session: AsyncSession, host_id: str, *, for_update: bool = False) -> Host:
     """Return the host row ``host_id`` names, or refuse with ``404 not_found``.
 
     A single-host write path: the row itself is what the handler mutates, so the
@@ -427,9 +427,19 @@ async def _get_host(session: AsyncSession, host_id: str) -> Host:
     id that is not a 26-character uppercase ULID answers ``422 invalid_host_id``
     with a fixed message instead of being compared against the column; only a
     well-formed id that names no row answers ``404 not_found``.
+
+    ``for_update`` claims the row for the rest of the transaction, which is what a
+    handler that destroys the row needs: a second request that reads it while the
+    first is still working waits here, and once the first commits it finds nothing
+    to lock and answers the same ``404 not_found`` a request that came too late
+    answers. Every other caller reads the row without a lock, so a delete never
+    blocks a read past the statement itself.
     """
     host_id = validated_host_id(host_id)
-    host = (await session.execute(select(Host).where(Host.id == host_id))).scalar_one_or_none()
+    statement = select(Host).where(Host.id == host_id)
+    if for_update:
+        statement = statement.with_for_update(of=Host)
+    host = (await session.execute(statement)).scalar_one_or_none()
     if host is None:
         raise _host_not_found(host_id)
     return host
@@ -1465,6 +1475,14 @@ async def delete_host(
 ) -> Response:
     """Remove a host, revoke its agent token and drop it from the live channel.
 
+    The host row is claimed ``FOR UPDATE`` before anything is read or written, so
+    two deletes of one host — an administrator who presses Delete twice, or two
+    administrators at once — run one after the other: the second waits for the
+    first to commit, finds the row gone and answers ``404 not_found``, the answer a
+    duplicate delete that arrives later gets. Without the claim both requests read
+    the row, both revoke the host's one token row, and the loser's write meets a
+    row the winner's cascade has already removed (plan 0.7.3, 0.14.1).
+
     The token is revoked before the delete so the agent's credential is dead even
     within the transaction. The host's deployments are deleted first, because
     ``deployments.target_id`` is ``ON DELETE RESTRICT`` against the
@@ -1480,13 +1498,16 @@ async def delete_host(
     known-host cache and the discovery module's remembered ports and process names
     forget the host once the delete has committed.
     """
-    host = await _get_host(session, id)
+    host = await _get_host(session, id, for_update=True)
     host_id = host.id
-    token_row = (
-        await session.execute(select(HostToken).where(HostToken.host_id == host_id))
-    ).scalar_one_or_none()
-    if token_row is not None and token_row.revoked_at is None:
-        token_row.revoked_at = _now()
+    # The revocation is a statement rather than an attribute set on the ORM row: an
+    # attribute set is only sent when something else flushes, and a flush that meets
+    # a token row already gone raises StaleDataError instead of answering the request.
+    await session.execute(
+        update(HostToken)
+        .where(HostToken.host_id == host_id, HostToken.revoked_at.is_(None))
+        .values(revoked_at=_now())
+    )
     # Read before the delete: the cascade removes these rows, while the tail
     # streams that follow them live in process memory and can only be told by id.
     source_ids: Sequence[int] = (

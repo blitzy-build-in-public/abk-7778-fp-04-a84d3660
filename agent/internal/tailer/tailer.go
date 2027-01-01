@@ -11,13 +11,16 @@
 // an inode reused after the original was unlinked is recognised instead of
 // trusted (AAP §0.2.1). Third, its memory is bounded: at most 1,000 lines per
 // source in a ring, 8 KiB of text per line, and nothing spooled to disk — the
-// 64 MB on-disk spool belongs to reports (AAP N2). Before a line's text is
-// capped, every C0 control byte, every DEL byte and every invalid UTF-8 byte
-// are replaced with U+FFFD: the control plane refuses all of them in a shipped
-// line (its PostgreSQL text columns cannot hold a NUL, and a stored line is
-// rendered back verbatim), and a batch it refuses is dropped rather than
-// retried, so one such line would otherwise take every line it was packed with
-// out of that host's log pipeline.
+// 64 MB on-disk spool belongs to reports (AAP N2). A line is shipped as the
+// file carries it: before its text is capped, only the bytes the control plane
+// refuses in a shipped line are replaced with U+FFFD — a NUL byte, a DEL byte
+// and every invalid UTF-8 byte (each byte of a CESU-8 encoded surrogate
+// included). A tab, a carriage return or an ANSI escape is ordinary log content
+// and goes through verbatim, because the control plane refuses only a NUL, a
+// DEL and an unpaired surrogate. A batch the control plane refuses is dropped
+// rather than retried, so the agent never ships a byte the control plane would
+// refuse: one such line would otherwise take every line it was packed with out
+// of that host's log pipeline.
 //
 // Lines reach the control plane as batches on POST /api/v1/agent/logs,
 // authenticated with the host's agent token. A batch the control plane cannot
@@ -229,9 +232,11 @@ type Line struct {
 	TS time.Time `json:"ts"`
 	// Level is one of debug, info, warn, error, critical or fatal.
 	Level string `json:"level"`
-	// Message is the original line text with every C0 control byte, every DEL
-	// byte and every invalid UTF-8 byte replaced by U+FFFD, capped at
-	// MaxLineBytes with a marker.
+	// Message is the original line text with each NUL byte, each DEL byte and
+	// each invalid UTF-8 byte replaced by U+FFFD, capped at MaxLineBytes with a
+	// marker. Every other byte — a tab, an ESC, another C0 control, ordinary
+	// unicode — is carried verbatim, because a line is stored as the file
+	// carries it.
 	Message string `json:"message"`
 	// Offset is the byte position in the file where this line starts.
 	Offset int64 `json:"-"`
@@ -1744,34 +1749,33 @@ func capMessage(text string, maxBytes int) string {
 }
 
 // sanitizeMessage makes a line's text safe to ship as the control plane's
-// message: every C0 control byte, every DEL byte and every byte that is not
-// valid UTF-8 becomes the Unicode replacement character U+FFFD. The control
-// plane holds a shipped line's message to the characters a stored line may
-// carry (its AgentLogLine schema): a NUL byte and an unpaired surrogate are what
-// PostgreSQL refuses, and the rest — a tab, a carriage return, an escape
-// sequence, a BEL, DEL — go with them because a stored line is rendered back
-// verbatim in the dashboard's log view, where a newline or an escape sequence
-// rewrites what the operator reads.
+// message. A line is stored as the file carries it, so only the bytes the
+// control plane refuses in a shipped line become the Unicode replacement
+// character U+FFFD: a NUL byte (0x00), a DEL byte (0x7f) and each byte that is
+// not valid UTF-8, which includes each byte of a CESU-8 encoded surrogate. A
+// tab, an interior carriage return, a BEL or an ANSI escape is ordinary log
+// content and is copied verbatim, as is a genuine U+FFFD.
 //
-// A line that carries any of them is answered with a 422, and a control plane
-// that refuses a batch is not retried: ship drops it, so one such line would
-// cost every line it was packed with. Replacing the offending bytes rather than
-// dropping them keeps the rest of the line readable and the batch whole, leaves
-// the level heuristic working (U+FFFD is not a word character, so a level token
-// still matches across it), and leaves the read position, which counts raw file
-// bytes, untouched. Plain UTF-8 text with no control character — almost every
-// line — is returned as it is, with no allocation on the common path.
+// The control plane refuses a NUL, a DEL and an unpaired surrogate in a
+// shipped line's message (its AgentLogLine schema), and a line that carries one
+// is answered with a 422; a control plane that refuses a batch is not retried:
+// ship drops it, so one such line would cost every line it was packed with.
+// Replacing the offending bytes rather than dropping them keeps the rest of the
+// line readable and the batch whole, leaves the level heuristic working (U+FFFD
+// is not a word character, so a level token still matches across it), and
+// leaves the read position, which counts raw file bytes, untouched. Plain UTF-8
+// text with no NUL and no DEL — almost every line — is returned as it is, with
+// no allocation on the common path.
 func sanitizeMessage(text string) string {
-	if utf8.ValidString(text) && !hasControlByte(text) {
+	if utf8.ValidString(text) && !hasRefusedByte(text) {
 		return text
 	}
 	var b strings.Builder
 	b.Grow(len(text))
 	for i := 0; i < len(text); {
-		if c := text[i]; c < 0x20 || c == 0x7f {
-			// One C0 control byte or DEL, a NUL above all, becomes one
-			// U+FFFD: every one of them is ASCII, so no continuation byte
-			// of a multi-byte rune can fall in this range.
+		if c := text[i]; c == 0x00 || c == 0x7f {
+			// A NUL or a DEL byte becomes one U+FFFD: both are ASCII, so no
+			// continuation byte of a multi-byte rune can fall in this range.
 			b.WriteRune(utf8.RuneError)
 			i++
 			continue
@@ -1791,12 +1795,14 @@ func sanitizeMessage(text string) string {
 	return b.String()
 }
 
-// hasControlByte reports whether text carries a C0 control byte or DEL — the
-// characters the control plane refuses in a log line's message. It is the fast
-// path's test, so a line of plain text is shipped without an allocation.
-func hasControlByte(text string) bool {
+// hasRefusedByte reports whether text carries a NUL byte or a DEL byte — the two
+// ASCII characters the control plane refuses in a log line's message, and the
+// only valid UTF-8 characters the replacement rule stops at. It is the fast
+// path's test, so a line of plain text, a tab or an ANSI escape included, is
+// shipped without an allocation.
+func hasRefusedByte(text string) bool {
 	for i := 0; i < len(text); i++ {
-		if c := text[i]; c < 0x20 || c == 0x7f {
+		if c := text[i]; c == 0x00 || c == 0x7f {
 			return true
 		}
 	}

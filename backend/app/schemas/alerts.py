@@ -23,14 +23,18 @@ of being stored and silently never firing:
 * the threshold, the breach count and the repeat interval are bounded by
   ``app.security.allowlist`` — the one implementation of plan 0.7.2's bounds —
   never by a second copy of the numbers here.
-* ``name`` and ``target`` are free text written verbatim into PostgreSQL text
-  columns, so they are held to the characters those columns can hold
+* the free-text members written verbatim into PostgreSQL text columns — a rule's
+  ``name``, ``target`` and ``unit``, the per-host override's ``target`` and the
+  silence ``reason`` — are held to the characters those columns can hold
   (``app.schemas.common.validated_text``): a NUL byte PostgreSQL refuses — and a
   lone surrogate no UTF-8 encoding can carry — answers ``422`` naming the field
-  instead of failing the INSERT or UPDATE as a ``500``, and the other C0 controls
-  and DEL are refused with them because the stored value is rendered back in the
-  rules table, where a newline or an escape sequence rewrites what the operator
-  reads.
+  instead of failing the INSERT or UPDATE as a ``500``, and the C0 controls other
+  than TAB and ESC, and DEL, are refused with them because the stored value is
+  rendered back in the rules table, the override editor and the alerts list,
+  where a newline or a carriage return rewrites what the operator reads. TAB and
+  ESC pass because the shared rule in ``app.schemas.common.validated_text`` is
+  the one definition of the text the column may hold, and a log line's tab and
+  ANSI escape are ordinary content.
 
 No model in this module can carry a credential. :class:`ChannelConfig` holds
 recipients only: the SMTP relay's endpoint and its credentials, and the Slack
@@ -177,18 +181,24 @@ _THRESHOLD_FLOOR_RULE: Final[str] = "threshold must be a finite number, zero or 
 _SILENCE_UNTIL_RULE: Final[str] = "until must be in the future"
 _SILENCE_REASON_RULE: Final[str] = "reason must not be blank"
 
-# Free-text rule messages. ``alert_rules.name`` and ``alert_rules.target`` are
-# written verbatim into PostgreSQL text columns, so each is held to the
-# characters such a column can carry: a NUL byte the driver refuses outright — or
-# a lone surrogate no UTF-8 encoding can hold — reached the database and failed
-# the INSERT/UPDATE as an unhandled 500 instead of being refused at the boundary.
-# The remaining C0 controls and DEL are refused with them, because the stored
-# value is rendered back in the rules table, where a newline or an escape
-# sequence rewrites what the operator reads. Fixed text, like every rule here:
-# neither interpolates the refused value, which reaches both the response body
-# and the log.
+# Free-text rule messages. Every free-text member of a request body here —
+# ``alert_rules.name``, ``alert_rules.unit``, ``alert_rules.target``, the
+# per-host ``alert_rule_overrides.target`` and the silence
+# ``alert_instances.silence_reason`` — is written verbatim into a PostgreSQL text
+# column, so each is held to the characters such a column can carry: a NUL byte
+# the driver refuses outright — or a lone surrogate no UTF-8 encoding can hold —
+# reached the database and failed the INSERT/UPDATE as an unhandled 500 instead
+# of being refused at the boundary. The C0 controls other than TAB and ESC, and
+# DEL, are refused with them, because the stored value is rendered back in the
+# rules table, the override editor and the alerts list, where a newline or a
+# carriage return rewrites what the operator reads; TAB and ESC pass through the
+# shared rule in ``app.schemas.common.validated_text``. Fixed text, like every
+# rule here: none interpolates the refused value, which reaches both the
+# response body and the log.
 _NAME_TEXT_RULE: Final[str] = "name must not contain control characters or unpaired surrogates"
+_UNIT_TEXT_RULE: Final[str] = "unit must not contain control characters or unpaired surrogates"
 _TARGET_TEXT_RULE: Final[str] = "target must not contain control characters or unpaired surrogates"
+_REASON_TEXT_RULE: Final[str] = "reason must not contain control characters or unpaired surrogates"
 
 # The patch members that correspond to a column which cannot hold NULL. A
 # request that explicitly sends ``null`` for one of them is refused rather than
@@ -396,6 +406,12 @@ class AlertRuleCreate(BaseModel):
         """Refuse a name carrying a control character or an unpaired surrogate."""
         return validated_text(value, _NAME_TEXT_RULE)
 
+    @field_validator("unit")
+    @classmethod
+    def _check_unit_text(cls, value: str) -> str:
+        """Refuse a unit carrying a control character or an unpaired surrogate."""
+        return validated_text(value, _UNIT_TEXT_RULE)
+
     @field_validator("target")
     @classmethod
     def _check_target_text(cls, value: str) -> str:
@@ -474,6 +490,18 @@ class AlertRuleUpdate(BaseModel):
         if value is None:
             return None
         return validated_text(value, _NAME_TEXT_RULE)
+
+    @field_validator("unit")
+    @classmethod
+    def _check_unit_text(cls, value: str | None) -> str | None:
+        """Refuse a unit carrying a control character or an unpaired surrogate.
+
+        An explicit ``null`` is left to :meth:`_check_supplied_fields`, which
+        refuses it with the field's own "may not be null" rule.
+        """
+        if value is None:
+            return None
+        return validated_text(value, _UNIT_TEXT_RULE)
 
     @field_validator("target")
     @classmethod
@@ -635,6 +663,18 @@ class AlertRuleOverridePut(BaseModel):
         if value is None:
             return None
         return _validate_breach_count(value)
+
+    @field_validator("target")
+    @classmethod
+    def _check_target_text(cls, value: str | None) -> str | None:
+        """Refuse an override target carrying a control character or an unpaired surrogate.
+
+        ``target`` is optional on an override — ``null`` means the host inherits
+        the rule's own target — so an absent value passes through untouched.
+        """
+        if value is None:
+            return None
+        return validated_text(value, _TARGET_TEXT_RULE)
 
 
 class AlertRuleOverrideRead(BaseModel):
@@ -823,6 +863,7 @@ class AlertSilenceRequest(BaseModel):
     @field_validator("reason")
     @classmethod
     def _check_reason(cls, value: str) -> str:
+        validated_text(value, _REASON_TEXT_RULE)
         if not value.strip():
             raise ValueError(_SILENCE_REASON_RULE)
         return value

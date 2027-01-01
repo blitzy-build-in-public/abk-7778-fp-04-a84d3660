@@ -41,14 +41,22 @@ configured checkout before any ``git`` invocation and refuses before git runs.
 ``remote``, ``branch`` and ``service_name`` are written verbatim into
 ``deployment_targets`` and pushed to the agent in a ``config.sync`` frame
 (plan 0.4.2, 0.7.2), so each is held to the characters PostgreSQL can store
-(``app.schemas.common.validated_text``), the rule a log source's path follows
-(``app.schemas.hosts``): a NUL byte or unpaired surrogate the driver refuses —
-which answers the generic ``422`` that names no member — and the C0 controls
-other than TAB and ESC, and DEL, which the database would store and the
-dashboard would render back, are refused at the boundary instead as a ``422``
-naming the member that carried them. The allowlist judges the path's shape
-alone and keeps refusing a NUL byte with its own rule, so the character rule
-runs after it for the two path members.
+(:func:`_validated_target_text`): a NUL byte or unpaired surrogate the driver
+refuses, and the C0 controls and DEL, which the database would store and the
+dashboard would render back, are refused at the boundary as a ``422`` naming the
+member that carried them. That rule runs before any other check on every member,
+so a NUL byte in any of the five answers ``422`` naming the member rather than
+the allowlist's own ``400``; the allowlist's shape check for the two path members
+(absolute, normalised, no ``..`` segment) then runs on text that has already
+passed and stays the one definition of that shape.
+
+The rule is stricter than the single-line stored-text rule the rest of the API
+applies (``app.schemas.common.validated_text``), which lets TAB and ESC through
+because a shipped log line carries a tab or an ANSI escape verbatim
+(``app.schemas.hosts``). A target member is none of those things — it is a
+checkout path, a git remote, a branch, a unit or compose service name stored as
+configuration, pushed to the agent and echoed back on the dashboard — so every C0
+control is refused here, TAB and ESC included.
 
 The allowlist validators are imported inside the validators that call them
 rather than at module top: ``app/security/allowlist.py`` imports ``AppError``
@@ -62,9 +70,9 @@ from __future__ import annotations
 import re
 from typing import Final, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.schemas.common import ULID, UtcDatetime, validated_text
+from app.schemas.common import ULID, UtcDatetime
 
 __all__ = [
     "MAX_OUTPUT_EXCERPT_LENGTH",
@@ -138,11 +146,11 @@ _COMPOSE_FILE_REFUSED_RULE: Final[str] = "compose_file applies only when service
 # Stored-text rule messages. Every member of a target is written verbatim into a
 # ``deployment_targets`` text column and pushed to the agent in a ``config.sync``
 # frame, so each is held to the characters such a column can carry
-# (``app.schemas.common.validated_text``): a NUL byte or unpaired surrogate the
-# driver refuses answered the generic 422 that names no member, and the C0
-# controls other than TAB and ESC, and DEL, were stored and rendered back to the
-# dashboard. Fixed text, like every rule in this module: none interpolates the
-# refused value, which reaches both the response body and the log.
+# (:func:`_validated_target_text`): a NUL byte or unpaired surrogate the driver
+# refuses answered the generic 422 that names no member, and the C0 controls and
+# DEL were stored and rendered back to the dashboard. Fixed text, like every rule
+# in this module: none interpolates the refused value, which reaches both the
+# response body and the log.
 _REPO_PATH_TEXT_RULE: Final[str] = (
     "repo_path must not contain control characters or unpaired surrogates"
 )
@@ -154,6 +162,29 @@ _BRANCH_TEXT_RULE: Final[str] = "branch must not contain control characters or u
 _SERVICE_NAME_TEXT_RULE: Final[str] = (
     "service_name must not contain control characters or unpaired surrogates"
 )
+
+# The characters no member of a target may carry: every C0 control (``\x00``-``\x1f``,
+# TAB and ESC included), DEL (``\x7f``) and the surrogate code points, which are not
+# Unicode scalar values at all so no UTF-8 encoding can carry them. The shared
+# single-line rule ``app.schemas.common.validated_text`` lets TAB and ESC through for
+# the log lines that carry them; a target member is configuration rather than log
+# text, so the whole C0 range is refused here. A NUL the driver refuses or a control
+# the dashboard would render back is thus a ``422`` naming the member instead.
+_FORBIDDEN_TARGET_TEXT_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
+
+
+def _validated_target_text(value: str, rule: str) -> str:
+    """Return ``value`` when it carries no control character or lone surrogate, else raise.
+
+    ``rule`` is the caller's own rule text — a module constant that names the member
+    and never interpolates the rejected value, which can itself carry a secret-shaped
+    string and reaches both the response body and the log. Raising :class:`ValueError`
+    from a pydantic field validator is what turns the refusal into this API's ``422
+    validation_error`` envelope naming that member in ``details["fields"]``.
+    """
+    if _FORBIDDEN_TARGET_TEXT_RE.search(value):
+        raise ValueError(rule)
+    return value
 
 
 def _validate_commit_sha(value: str | None) -> str | None:
@@ -203,12 +234,13 @@ class DeploymentTargetCreate(BaseModel):
     (plan 0.7.2, 0.7.1, 0.4.3).
 
     Each member is also stored verbatim in a ``deployment_targets`` text column
-    and pushed in a ``config.sync`` frame, so every one of them is held to the
-    characters that column can carry (``app.schemas.common.validated_text``): a
-    C0 control other than TAB and ESC, a DEL or an unpaired surrogate answers
-    ``422`` naming the member instead of reaching the row, and so does a NUL byte
-    in ``remote``, ``branch`` or a compose ``service_name``. In ``repo_path`` and
-    ``compose_file`` the allowlist's own NUL-byte refusal answers first.
+    and pushed in a ``config.sync`` frame, so every one of them — ``repo_path``,
+    ``compose_file``, ``remote``, ``branch`` and ``service_name`` — is held to
+    the stored-text rule (:func:`_validated_target_text`) before any other check:
+    a NUL byte, any C0 control (TAB and ESC included), a DEL or an unpaired
+    surrogate answers ``422`` naming the member instead of reaching the row. The
+    allowlist's shape check for the two path members runs after it, on text that
+    has already passed.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -232,69 +264,67 @@ class DeploymentTargetCreate(BaseModel):
     def _validate_repo_path(cls, value: str) -> str:
         """Refuse a relative, traversal-shaped or unstorable checkout path.
 
-        Declared before every other field so a relative path is rejected before
-        anything else is looked at: this is the value the agent passes to
-        ``git -C``, and ``validate_repo_path`` is the one definition of its
-        shape — absolute, normalised, no ``..`` segment, no NUL byte. The
+        Declared before every other field so an unstorable or relative path is
+        rejected before anything else is looked at: this is the value the agent
+        passes to ``git -C``, and ``validate_repo_path`` is the one definition of
+        its shape — absolute, normalised, no ``..`` segment, no NUL byte. The
         existence half of the rule is enforced on the host by the agent's deploy
         runner (``agent/internal/channel/deploy.go``) before any git invocation
         (plan 0.7.2, 0.7.1), not here: the control plane cannot see a managed
         host's filesystem and performs no operation on a host (plan 0.4.3).
 
-        The allowlist judges the shape alone, so the normalised path is then
-        held to the stored-text rule (``app.schemas.common.validated_text``): a
-        control character PostgreSQL would store and push to the agent in a
-        ``config.sync`` frame is refused here as a ``422`` naming ``repo_path``.
-        The allowlist runs first, which is what keeps its own refusal of a NUL
-        byte and of a relative path unchanged.
+        The stored-text rule (:func:`_validated_target_text`) runs first, so a
+        NUL byte, any C0 control, a DEL or an unpaired surrogate PostgreSQL would
+        refuse, store or render back answers ``422`` naming ``repo_path``.
+        ``validate_repo_path`` then judges the shape of text that has already
+        passed, which keeps the allowlist the one definition of an absolute,
+        normalised path.
         """
         from app.security.allowlist import validate_repo_path
 
-        return validated_text(validate_repo_path(value), _REPO_PATH_TEXT_RULE)
+        return validate_repo_path(_validated_target_text(value, _REPO_PATH_TEXT_RULE))
 
     @field_validator("compose_file")
     @classmethod
     def _validate_compose_file(cls, value: str | None) -> str | None:
-        """Hold the compose file to the checkout's path shape and text rule."""
+        """Hold the compose file to the stored-text rule first, then the checkout's path shape."""
         if value is None:
             return None
         from app.security.allowlist import validate_repo_path
 
-        return validated_text(validate_repo_path(value), _COMPOSE_FILE_TEXT_RULE)
+        return validate_repo_path(_validated_target_text(value, _COMPOSE_FILE_TEXT_RULE))
 
     @field_validator("remote")
     @classmethod
     def _check_remote_text(cls, value: str) -> str:
         """Refuse a remote name carrying a control character or an unpaired surrogate."""
-        return validated_text(value, _REMOTE_TEXT_RULE)
+        return _validated_target_text(value, _REMOTE_TEXT_RULE)
 
     @field_validator("branch")
     @classmethod
     def _check_branch_text(cls, value: str) -> str:
         """Refuse a branch name carrying a control character or an unpaired surrogate."""
-        return validated_text(value, _BRANCH_TEXT_RULE)
+        return _validated_target_text(value, _BRANCH_TEXT_RULE)
 
     @field_validator("service_name")
     @classmethod
-    def _check_service_name_text(cls, value: str, info: ValidationInfo) -> str:
-        """Hold a compose service name to the stored-text rule.
+    def _check_service_name_text(cls, value: str) -> str:
+        """Hold a service name to the stored-text rule, whichever restart path it names.
 
         A compose service name is one argv word the host's ``docker compose``
-        receives and a value stored verbatim in ``deployment_targets``, so it
-        carries the stored-text rule (``app.schemas.common.validated_text``) like
-        every other member: the C0 controls and unpaired surrogates the unit-name
-        alphabet would catch for a systemd target would otherwise reach the row
-        and the agent's ``config.sync`` frame.
+        receives and a systemd unit name is one ``systemctl restart`` argument,
+        and either is stored verbatim in ``deployment_targets`` and pushed to the
+        agent in a ``config.sync`` frame, so both carry the stored-text rule
+        (:func:`_validated_target_text`) like every other member: a NUL byte, any
+        C0 control (TAB and ESC included), a DEL or an unpaired surrogate answers
+        ``422`` naming ``service_name``.
 
-        A systemd target is left to ``validate_unit_name`` in
-        :meth:`_check_service_path`, whose alphabet admits no control character,
-        DEL or surrogate; ``service_kind`` is declared before this field, so its
-        value is in ``info.data`` and the two rules each judge only the restart
-        path they belong to.
+        A systemd target is still held to ``validate_unit_name`` in
+        :meth:`_check_service_path`, whose closed alphabet refuses what the
+        stored-text rule lets through — a space, a semicolon, a slash, a pipe or
+        a non-ASCII character.
         """
-        if info.data.get("service_kind") == "compose":
-            return validated_text(value, _SERVICE_NAME_TEXT_RULE)
-        return value
+        return _validated_target_text(value, _SERVICE_NAME_TEXT_RULE)
 
     @model_validator(mode="after")
     def _check_service_path(self) -> Self:

@@ -89,7 +89,7 @@ from typing import Annotated, Final, Literal, NoReturn
 
 from fastapi import Depends, Request, WebSocket
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.exceptions import WebSocketException
 from starlette.websockets import WebSocketState
@@ -410,7 +410,7 @@ def _valid_host_id(value: str | None) -> str | None:
         return None
 
 
-async def _revoke_agent_token(session: AsyncSession, host: Host, token_row: HostToken) -> None:
+async def _revoke_agent_token(session: AsyncSession, host: Host) -> None:
     """Apply plan 0.4.2's durable revocation after the failure threshold.
 
     Both halves are written together and committed here, not left to the request's
@@ -419,9 +419,30 @@ async def _revoke_agent_token(session: AsyncSession, host: Host, token_row: Host
     and the fifth failure would have to be repeated after every restart. ``revoked_at``
     stops the token being accepted at all and ``hosts.status = 'auth_failed'`` is what
     the dashboard shows, so an operator sees why the host went silent.
+
+    Both halves are statements rather than attribute writes on the rows
+    :func:`_verify_agent_host` loaded, because those two rows are read without a row lock
+    and the argon2id verification between that read and this write runs on a worker thread
+    for tens of milliseconds while the loop keeps serving other requests: a
+    ``DELETE /api/v1/hosts/{id}`` that commits inside that window takes both rows with it
+    (``hosts.id`` cascades to ``host_tokens``, plan 0.7.2), and an attribute write would
+    then flush an ``UPDATE`` matching no row — SQLAlchemy's ``StaleDataError``, which the
+    API answers ``500 internal_error`` instead of the refusal's ``401``. A statement that
+    matches no row is simply done: a deleted host has no credential left to revoke, and
+    the request still answers the uniform ``401`` (plan 0.4.2). The host row is written
+    first and the token row second, the order ``delete_host`` claims them in, so the two
+    transactions cannot deadlock.
     """
-    token_row.revoked_at = datetime.now(UTC)
-    host.status = HostStatus.auth_failed.value
+    await session.execute(
+        update(Host).where(Host.id == host.id).values(status=HostStatus.auth_failed.value)
+    )
+    # ``revoked_at IS NULL`` keeps the first revocation's instant when two requests revoke
+    # one credential at once, the guard ``delete_host``'s own revocation carries.
+    await session.execute(
+        update(HostToken)
+        .where(HostToken.host_id == host.id, HostToken.revoked_at.is_(None))
+        .values(revoked_at=datetime.now(UTC))
+    )
     await session.commit()
     # The host id is not a secret and the failure count is the whole message; the token,
     # its hash and the header it arrived in are never logged (plan 0.14.2). The host and
@@ -502,7 +523,7 @@ async def _verify_agent_host(
 
     auth_failures.record_failure(valid_host_id)
     if auth_failures.is_revoked(valid_host_id):
-        await _revoke_agent_token(session, host, token_row)
+        await _revoke_agent_token(session, host)
     raise _agent_unauthorized()
 
 

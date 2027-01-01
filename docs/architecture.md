@@ -271,10 +271,12 @@ the last complete window on the grid ending at its scheduled instant — `[T-5m,
 summarises, so a 5-minute point sits at `s` for the samples in `[s, s+5m)` and the hourly task's
 `[H, T)` covers exactly the twelve 5-minute points of the hour. The offset leaves room for a
 late report without widening the window: the task executes its offset after the scheduled
-instant while `now()` and the range still end there. A chart read of a rollup bucket returns
-those stored points as stored — the resolution is the bucket — because an `aggregateWindow`
-over them would re-window points that already lie on the grid and relabel each to the next
-window's stop. Alert evaluation never reads either store: it evaluates the report in hand.
+instant while `now()` and the range still end there. A read of a rollup bucket — the host
+chart, `GET /api/v1/hosts/{id}/metrics`, or the fleet overview's sparkline trend,
+`GET /api/v1/hosts/summary` — returns those stored points as stored: the resolution is the
+bucket, and an `aggregateWindow` over them would re-window points that already lie on the grid
+and relabel each to the next window's stop. Alert evaluation never reads either store: it
+evaluates the report in hand.
 
 ### Read path: reports, SLA and incidents
 

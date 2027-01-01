@@ -9,13 +9,13 @@ is what QA finding F08 asked for. What the suite pins, and why each pin matters:
 * **One query answers every host.** Each builder narrows to the selected hosts with
   ``contains(value: r.host_id, set: [...])`` and keeps ``host_id``, so every record names the
   host it belongs to and the query count is flat as the fleet grows.
-* **One bucket rule, no literal.** The trend builder reads the bucket
-  :func:`app.influx.queries.bucket_for` names for the resolution it is handed and adds
-  ``aggregateWindow(every: <5m|1h>, fn: mean, createEmpty: false)`` only for the two rollup
-  buckets — this builder's own pipeline, where :func:`app.influx.queries.metric_query` aggregates
-  nothing at any resolution and returns the rollup buckets' stored points as stored (plan 0.4.4).
-  The module spells no bucket name of its own and no ``usage_total`` field, because bucket names
-  are configuration and utilisation is derived (plan 0.4.7).
+* **One bucket rule, no literal, no aggregate.** The trend builder reads the bucket
+  :func:`app.influx.queries.bucket_for` names for the resolution it is handed and aggregates
+  nothing at any resolution — the rule :func:`app.influx.queries.metric_query` keeps for a chart
+  read: the raw bucket already holds one point per report interval and each rollup bucket holds
+  one already-aggregated point per window, so a rollup read returns its stored points as stored
+  (plan 0.4.4). The module spells no bucket name of its own and no ``usage_total`` field, because
+  bucket names are configuration and utilisation is derived (plan 0.4.7).
 * **Only validated host ids are interpolated.** Flux has no bind parameters, so each id is
   checked against the shared ULID type before it reaches the query text; a tag value a host
   reports travels as a kept column and never as query text. An empty host set is refused
@@ -109,8 +109,8 @@ DISK_LATEST_QUERY = (
 )
 
 # The three trend pipelines over three windows that choose each bucket: one hour, one day,
-# forty-five days. The raw read carries no aggregate; the two rollup reads carry the mean
-# over their bucket's period, where `metric_query` returns the stored points as stored.
+# forty-five days. None of them aggregates: each bucket already holds the points the read
+# wants, and an aggregateWindow over them would relabel each to the next window's stop.
 TREND_RAW_QUERY = (
     'from(bucket: "site_raw")\n'
     "    |> range(start: 2026-03-01T09:00:00Z, stop: 2026-03-01T10:00:00Z)\n"
@@ -126,7 +126,6 @@ TREND_FIVE_MINUTES_QUERY = (
     '    |> filter(fn: (r) => r._measurement == "cpu" and r._field == "usage_idle" '
     'and r.cpu == "cpu-total" and '
     f'contains(value: r.host_id, set: ["{HOST_ID}"]))\n'
-    "    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n"
     '    |> keep(columns: ["_time", "_value", "_field", "host_id"])\n'
     '    |> sort(columns: ["_time"])'
 )
@@ -136,7 +135,6 @@ TREND_ONE_HOUR_QUERY = (
     '    |> filter(fn: (r) => r._measurement == "cpu" and r._field == "usage_idle" '
     'and r.cpu == "cpu-total" and '
     f'contains(value: r.host_id, set: ["{HOST_ID}"]))\n'
-    "    |> aggregateWindow(every: 1h, fn: mean, createEmpty: false)\n"
     '    |> keep(columns: ["_time", "_value", "_field", "host_id"])\n'
     '    |> sort(columns: ["_time"])'
 )
@@ -257,13 +255,12 @@ def test_fleet_latest_query_answers_several_hosts_with_one_query(
 
 
 @pytest.mark.parametrize(
-    ("resolution", "width", "expected", "aggregate", "bucket_key"),
+    ("resolution", "width", "expected", "bucket_key"),
     [
         pytest.param(
             Resolution.raw,
             timedelta(hours=1),
             TREND_RAW_QUERY,
-            None,
             "raw",
             id="raw",
         ),
@@ -271,7 +268,6 @@ def test_fleet_latest_query_answers_several_hosts_with_one_query(
             Resolution.five_minutes,
             timedelta(days=1),
             TREND_FIVE_MINUTES_QUERY,
-            "aggregateWindow(every: 5m, fn: mean, createEmpty: false)",
             "5m",
             id="five-minutes",
         ),
@@ -279,7 +275,6 @@ def test_fleet_latest_query_answers_several_hosts_with_one_query(
             Resolution.one_hour,
             timedelta(days=45),
             TREND_ONE_HOUR_QUERY,
-            "aggregateWindow(every: 1h, fn: mean, createEmpty: false)",
             "1h",
             id="one-hour",
         ),
@@ -290,21 +285,17 @@ def test_fleet_trend_query_renders_each_resolution_byte_for_byte(
     resolution: Resolution,
     width: timedelta,
     expected: str,
-    aggregate: str | None,
     bucket_key: str,
 ) -> None:
-    """The trend pipeline aggregates for the two rollup buckets only, byte for byte."""
+    """The trend pipeline carries no aggregate at any resolution, byte for byte."""
     _patch_buckets(monkeypatch, BUCKETS)
 
     rendered = fleet_trend_query([HOST_ID], NOW - width, NOW, resolution)
 
     assert rendered == expected
     assert rendered.splitlines()[0] == f'from(bucket: "{BUCKETS[bucket_key]}")'
-    if aggregate is None:
-        assert "aggregateWindow(" not in rendered
-    else:
-        assert aggregate in rendered
-        assert rendered.count("aggregateWindow(") == 1
+    assert "aggregateWindow" not in rendered
+    assert "fn: mean" not in rendered
     positions = [
         rendered.index("range(start:"),
         rendered.index('r._measurement == "cpu"'),
@@ -313,8 +304,6 @@ def test_fleet_trend_query_renders_each_resolution_byte_for_byte(
         rendered.index('sort(columns: ["_time"])'),
     ]
     assert positions == sorted(positions)
-    if aggregate is not None:
-        assert rendered.index("contains(value: r.host_id") < rendered.index("aggregateWindow(")
 
 
 def test_fleet_trend_query_follows_the_configured_bucket_names(
@@ -466,7 +455,7 @@ def test_fleet_latest_query_refuses_a_family_outside_the_closed_set(
 def test_fleet_trend_query_refuses_a_resolution_outside_the_three_buckets(
     monkeypatch: pytest.MonkeyPatch, resolution: str
 ) -> None:
-    """No step outside raw, 5m and 1h reaches a bucket lookup or an aggregateWindow period."""
+    """No step outside raw, 5m and 1h reaches a bucket lookup."""
     _patch_buckets(monkeypatch, BUCKETS)
 
     with pytest.raises(AppError) as excinfo:
@@ -542,4 +531,23 @@ def test_the_module_source_spells_no_bucket_name_or_derived_field() -> None:
     assert "__all__" in source
     assert "bucket_for" in source
     assert '"usage_idle"' in source
-    assert "createEmpty: false" in source
+    assert '"cpu-total"' in source
+
+
+def test_no_fleet_read_aggregates_its_bucket_at_any_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every fleet read returns its bucket's stored points as stored, at any resolution.
+
+    The raw bucket holds one point per report interval and each rollup bucket one already
+    aggregated, start-labelled point per window, so an ``aggregateWindow`` stage would
+    re-window points that already lie on the epoch grid and relabel each to the next
+    window's stop — the rule ``metric_query`` keeps for a chart read.
+    """
+    rendered = _render_all(monkeypatch)
+
+    # The three newest-sample reads and the trend at all three resolutions.
+    assert len(rendered) == 6
+    for query in rendered:
+        assert "aggregateWindow" not in query, query
+        assert "fn: mean" not in query, query

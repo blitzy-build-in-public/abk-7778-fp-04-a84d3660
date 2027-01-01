@@ -736,13 +736,16 @@ A deployment target (`GET /api/v1/hosts/{id}/deployment-targets`, `{target}`) is
 | `compose_file` | string \| null | `deployment_targets.compose_file`; the file the compose restart argv names — see [Member provenance](#member-provenance) |
 | `rejection_reason` | string \| null | The agent's refusal text when the host's last `config.sync` push refused this target — its `repo_path` or `compose_file` lies outside the deployable paths the host's local `agent.yaml` `deployment_targets` grant — and `null` when the agent refused nothing; a later push the agent accepts clears it — see [Member provenance](#member-provenance) |
 
-Every member of a target is stored verbatim in its `deployment_targets` column and pushed
-to the agent in a `config.sync` frame, so each is also held to the stored-text rule
-(`app.schemas.common.validated_text`, the rule a log source's path follows): a C0 control
-other than TAB and ESC, a DEL or an unpaired surrogate answers `422 validation_error` with
-`details.fields` keyed by the member — and so does a NUL byte in `remote`, `branch` or a
-compose `service_name`; in `repo_path` and `compose_file` the allowlist's own NUL-byte
-refusal answers first as `400 validation_error`.
+Every member of a target (`repo_path`, `compose_file`, `remote`, `branch`, `service_name`) is
+stored verbatim in its `deployment_targets` column and pushed to the agent in a `config.sync`
+frame, so each is held to the stored-text rule before any other check: a NUL byte, any C0
+control (TAB and ESC included), a DEL or an unpaired surrogate answers `422 validation_error`
+with `details.fields` keyed by the member that carried it. That rule is stricter than the
+single-line rule a log source's path follows (`app.schemas.common.validated_text`, which lets
+TAB and ESC through for shipped log lines), because a target member is configuration rather
+than log text. The allowlist's path shape check for `repo_path` and `compose_file` (absolute,
+normalised, no `..` segment) runs after it and answers its own `400 validation_error` for a
+path of the wrong shape.
 
 A deployment row (`GET /api/v1/deployments`, `{deployment}`) is `Deployment`:
 `{id, host_id, target_id, requested_by, kind, from_sha, to_sha, status, started_at,

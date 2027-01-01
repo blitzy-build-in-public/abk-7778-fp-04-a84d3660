@@ -500,7 +500,8 @@ async def test_targets_of_an_unknown_host_are_not_found(
 
 # The bodies that must be refused before any row exists. Each names the rule it breaks:
 # a checkout path that is not absolute, a compose restart path with no compose file, a
-# compose file on a systemd target, and a unit name carrying shell characters.
+# compose file on a systemd target, a unit name carrying shell characters, and a stored
+# member carrying a NUL byte or a C0 control character.
 INVALID_TARGET_BODIES: tuple[tuple[str, dict[str, Any], int], ...] = (
     (
         "relative-repo-path",
@@ -535,11 +536,21 @@ INVALID_TARGET_BODIES: tuple[tuple[str, dict[str, Any], int], ...] = (
     (
         "nul-byte-repo-path",
         {"repo_path": "/srv/app\x00", "service_name": "demo", "service_kind": "systemd"},
-        400,
+        422,
     ),
     (
         "control-character-repo-path",
         {"repo_path": "/srv/ap\x07p", "service_name": "demo", "service_kind": "systemd"},
+        422,
+    ),
+    (
+        "nul-byte-compose-file",
+        {
+            "repo_path": "/srv/app",
+            "service_name": "demo",
+            "service_kind": "compose",
+            "compose_file": "/srv/app/docker-compose.yml\x00",
+        },
         422,
     ),
     (
@@ -579,15 +590,17 @@ async def test_an_invalid_target_is_refused_and_stores_nothing(
     body: dict[str, Any],
     expected_status: int,
 ) -> None:
-    """The checkout path, the compose-file rule and the unit name are the contract.
+    """The stored text, the path's shape, the compose-file pairing and the unit name.
 
-    ``repo_path`` and the unit name go through ``app.security.allowlist``, whose refusal
-    is a ``400 validation_error`` carrying the rule's own wording and none of the rejected
-    text; the compose-file pairing is ``DeploymentTargetCreate``'s model validator, whose
-    ``ValueError`` pydantic turns into the API's ``422``, and a stored member carrying a
-    control character is refused the same way by the shared stored-text rule
-    (``app.schemas.common.validated_text``). Either way no row is stored and no
-    configuration is pushed to the host.
+    A NUL byte or other control character in any stored member — ``repo_path`` and
+    ``compose_file`` included — is refused by the target stored-text rule as ``422
+    validation_error`` naming the member.
+    What ``app.security.allowlist`` still refuses it refuses as ``400 validation_error``
+    carrying the rule's own wording and none of the rejected text: ``repo_path`` or
+    ``compose_file`` that is relative or traversal-shaped, and a systemd unit name outside
+    the unit alphabet. The compose-file pairing is ``DeploymentTargetCreate``'s model
+    validator, whose ``ValueError`` pydantic turns into the API's ``422``. Either way no
+    row is stored and no configuration is pushed to the host.
     """
     host, _token = await make_host()
     fake_registry.register(host.id)
@@ -612,14 +625,24 @@ async def test_a_target_member_carrying_a_control_character_is_refused_naming_th
     """A control character in a stored member is refused under that member, and nothing lands.
 
     Every member of a target is written verbatim into ``deployment_targets`` and pushed to
-    the agent in a ``config.sync`` frame, so a NUL byte the driver refuses — and the C0
-    controls, DEL and surrogates PostgreSQL would store and the dashboard would render back —
-    answer ``422 validation_error`` with ``details["fields"]`` keyed by the member the body
-    named, no row stored and no frame sent.
+    the agent in a ``config.sync`` frame, so a NUL byte the driver refuses — and any C0
+    control (TAB and ESC included), DEL and surrogates PostgreSQL would store and the
+    dashboard would render back — answer ``422 validation_error`` with ``details["fields"]``
+    keyed by the member the body named — ``repo_path``, ``compose_file`` and a systemd or
+    compose ``service_name`` alike, no row stored and no frame sent.
     """
     host, _token = await make_host()
     fake_registry.register(host.id)
     cases = (
+        (
+            "nul-in-the-repo-path",
+            {
+                "repo_path": "/srv/app\x00",
+                "service_name": "demo",
+                "service_kind": "systemd",
+            },
+            "repo_path",
+        ),
         (
             "bell-in-the-repo-path",
             {
@@ -628,6 +651,16 @@ async def test_a_target_member_carrying_a_control_character_is_refused_naming_th
                 "service_kind": "systemd",
             },
             "repo_path",
+        ),
+        (
+            "nul-in-the-compose-file",
+            {
+                "repo_path": "/srv/app",
+                "service_name": "demo",
+                "service_kind": "compose",
+                "compose_file": "/srv/app/docker-compose.yml\x00",
+            },
+            "compose_file",
         ),
         (
             "bell-in-the-compose-file",
@@ -669,6 +702,54 @@ async def test_a_target_member_carrying_a_control_character_is_refused_naming_th
             },
             "service_name",
         ),
+        (
+            "nul-in-a-systemd-service-name",
+            {
+                "repo_path": "/srv/app",
+                "service_name": "de\x00mo",
+                "service_kind": "systemd",
+            },
+            "service_name",
+        ),
+        (
+            "bell-in-a-systemd-service-name",
+            {
+                "repo_path": "/srv/app",
+                "service_name": "de\x07mo",
+                "service_kind": "systemd",
+            },
+            "service_name",
+        ),
+        (
+            "tab-in-the-branch",
+            {
+                "repo_path": "/srv/app",
+                "branch": "ma\tin",
+                "service_name": "demo",
+                "service_kind": "systemd",
+            },
+            "branch",
+        ),
+        (
+            "escape-in-the-remote",
+            {
+                "repo_path": "/srv/app",
+                "remote": "ori\x1bgin",
+                "service_name": "demo",
+                "service_kind": "systemd",
+            },
+            "remote",
+        ),
+        (
+            "tab-in-a-compose-service-name",
+            {
+                "repo_path": "/srv/app",
+                "service_name": "we\tb",
+                "service_kind": "compose",
+                "compose_file": COMPOSE_FILE,
+            },
+            "service_name",
+        ),
     )
     for label, body, member in cases:
         response = await client.post(
@@ -678,6 +759,7 @@ async def test_a_target_member_carrying_a_control_character_is_refused_naming_th
         assert set(error["details"]["fields"]) == {member}, label
         assert "must not contain control characters" in error["details"]["fields"][member], label
         assert "\\u0007" not in response.text and "\\u0000" not in response.text, label
+        assert "\\u001b" not in response.text and "\\t" not in response.text, label
 
     assert frames_for(fake_registry, host) == []
     async with db_session_module.session_scope() as session:

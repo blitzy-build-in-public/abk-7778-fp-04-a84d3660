@@ -62,7 +62,7 @@ import asyncio
 import contextlib
 import logging
 import threading
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1725,6 +1725,392 @@ async def test_a_patch_claims_the_host_row_before_it_writes(
         )
     ).all()
     assert dict(labels) == {"env": "prod"}
+
+
+# ------------------------------------- host-subresource writes: the row-lock claim
+#
+# The five host-subresource writers — create_log_source, update_log_source,
+# create_service_check, update_service_check and delete_service_check — insert, update or
+# delete rows of ``log_sources`` and ``service_checks``, which a host delete removes through
+# their ``hosts.id ON DELETE CASCADE`` foreign keys. Each claims the host row ``FOR UPDATE``
+# before its read of it, the claim ``delete_host`` makes, so a delete that would remove those
+# rows runs either before the writer or after it: before it, the writer's locked read finds
+# no row and answers ``404 not_found``; after it, the writer commits first and the delete
+# then waits for that commit. Without the claim a delete committing between the unlocked
+# read and the writer's flush leaves its statement with no row — StaleDataError for an
+# update or delete, a foreign-key IntegrityError for an insert — answered ``500
+# internal_error`` instead of the ``404 not_found`` a host that is gone answers (plan 0.7.3,
+# 0.14.1).
+
+
+class _GatedCommitSession:
+    """A session double whose ``commit`` pauses until the test releases it.
+
+    The handler has read the host and staged its writes when it reaches the commit, and its
+    transaction — with any row lock the read took — is still open, so an independent
+    connection can probe the lock before the write lands. Everything else is delegated to the
+    real session, whose commit runs once the test releases the pause.
+    """
+
+    def __init__(
+        self, session: AsyncSession, entered: asyncio.Event, release: asyncio.Event
+    ) -> None:
+        self._session = session
+        self._entered = entered
+        self._release = release
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate everything else — ``execute``, ``add``, ``delete`` — untouched."""
+        return getattr(self._session, name)
+
+    async def commit(self) -> None:
+        """Signal the pause, wait to be released, then commit the real session."""
+        self._entered.set()
+        await asyncio.wait_for(self._release.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+        await self._session.commit()
+
+
+def _gate_request_commits(
+    app_instance: FastAPI, session: AsyncSession
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """Point the request session at one whose ``commit`` pauses for the test.
+
+    Answers the two events the pause is driven by: ``entered`` is set when a handler reaches
+    its commit, and ``release`` lets that commit run for real.
+    """
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    gated = _GatedCommitSession(session, entered, release)
+
+    async def _gated_session() -> AsyncIterator[AsyncSession]:
+        yield gated
+
+    app_instance.dependency_overrides[get_session] = _gated_session
+    return entered, release
+
+
+async def _prove_the_host_row_is_claimed(
+    app_instance: FastAPI,
+    database: _Database,
+    send: Callable[[], Awaitable[httpx.Response]],
+) -> httpx.Response:
+    """Run ``send`` paused at its commit and prove the host row is locked until then.
+
+    The request's session is replaced with one whose ``commit`` waits for the test, so the
+    handler stands between ``_get_host`` and its commit with nothing written yet. An
+    independent connection asking for the same host row ``FOR UPDATE NOWAIT`` is refused
+    SQLSTATE ``55P03`` while it stands there — the lock a concurrent delete must wait on;
+    without the claim the probe would take the row, the delete would commit and the handler's
+    write would meet a row the cascade had removed (plan 0.7.3, 0.14.1).
+    """
+    entered, release = _gate_request_commits(app_instance, database.session)
+    task = asyncio.create_task(send())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+        await _assert_host_row_locked(database, database.host_id)
+    finally:
+        release.set()
+        response = await asyncio.wait_for(task, timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+    return response
+
+
+async def test_creating_a_log_source_claims_the_host_row_before_it_writes(
+    client: httpx.AsyncClient,
+    app_instance: FastAPI,
+    database: _Database,
+    admin_headers: dict[str, str],
+) -> None:
+    """A log-source insert holds the host row lock from its read until its commit."""
+    response = await _prove_the_host_row_is_claimed(
+        app_instance,
+        database,
+        lambda: client.request(
+            "POST",
+            f"/api/v1/hosts/{database.host_id}/log-sources",
+            json={"name": "app", "path": "/var/log/app.log", "allowed_root": "/var/log"},
+            headers=admin_headers,
+        ),
+    )
+
+    assert response.status_code == 201, response.text
+    assert list(response.json()) == ["source"]
+    assert await _count_host_rows(database, LogSource, LogSource.host_id, database.host_id) == 1
+
+
+async def test_updating_a_log_source_claims_the_host_row_before_it_writes(
+    client: httpx.AsyncClient,
+    app_instance: FastAPI,
+    database: _Database,
+    admin_headers: dict[str, str],
+) -> None:
+    """A log-source update holds the host row lock from its read until its commit."""
+    source_id = await _log_source(database)
+
+    response = await _prove_the_host_row_is_claimed(
+        app_instance,
+        database,
+        lambda: client.request(
+            "PATCH",
+            f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}",
+            json={"enabled": False},
+            headers=admin_headers,
+        ),
+    )
+
+    assert response.status_code == 200, response.text
+    assert list(response.json()) == ["source"]
+    enabled = await database.session.scalar(
+        sa.select(LogSource.enabled).where(LogSource.id == source_id)
+    )
+    assert enabled is False
+
+
+async def test_creating_a_service_check_claims_the_host_row_before_it_writes(
+    client: httpx.AsyncClient,
+    app_instance: FastAPI,
+    database: _Database,
+    admin_headers: dict[str, str],
+) -> None:
+    """A service-check insert holds the host row lock from its read until its commit."""
+    response = await _prove_the_host_row_is_claimed(
+        app_instance,
+        database,
+        lambda: client.request(
+            "POST",
+            f"/api/v1/hosts/{database.host_id}/service-checks",
+            json={"kind": "tcp", "target": "10.0.0.5", "port": 5432},
+            headers=admin_headers,
+        ),
+    )
+
+    assert response.status_code == 201, response.text
+    assert list(response.json()) == ["check"]
+    assert (
+        await _count_host_rows(database, ServiceCheck, ServiceCheck.host_id, database.host_id) == 1
+    )
+
+
+async def test_updating_a_service_check_claims_the_host_row_before_it_writes(
+    client: httpx.AsyncClient,
+    app_instance: FastAPI,
+    database: _Database,
+    admin_headers: dict[str, str],
+) -> None:
+    """A service-check update holds the host row lock from its read until its commit."""
+    check_id = await _service_check(database)
+
+    response = await _prove_the_host_row_is_claimed(
+        app_instance,
+        database,
+        lambda: client.request(
+            "PATCH",
+            f"/api/v1/hosts/{database.host_id}/service-checks/{check_id}",
+            json={"interval_seconds": 120},
+            headers=admin_headers,
+        ),
+    )
+
+    assert response.status_code == 200, response.text
+    assert list(response.json()) == ["check"]
+    interval = await database.session.scalar(
+        sa.select(ServiceCheck.interval_seconds).where(ServiceCheck.id == check_id)
+    )
+    assert interval == 120
+
+
+async def test_deleting_a_service_check_claims_the_host_row_before_it_writes(
+    client: httpx.AsyncClient,
+    app_instance: FastAPI,
+    database: _Database,
+    admin_headers: dict[str, str],
+) -> None:
+    """A service-check delete holds the host row lock from its read until its commit."""
+    check_id = await _service_check(database)
+
+    response = await _prove_the_host_row_is_claimed(
+        app_instance,
+        database,
+        lambda: client.request(
+            "DELETE",
+            f"/api/v1/hosts/{database.host_id}/service-checks/{check_id}",
+            headers=admin_headers,
+        ),
+    )
+
+    assert response.status_code == 204, response.text
+    assert response.content == b""
+    assert (
+        await _count_host_rows(database, ServiceCheck, ServiceCheck.host_id, database.host_id) == 0
+    )
+
+
+async def test_a_log_source_insert_overlapping_a_host_delete_answers_201_or_404_never_500(
+    app_instance: FastAPI,
+    database: _Database,
+    admin_headers: dict[str, str],
+) -> None:
+    """An insert whose host is deleted underneath it answers its source or not_found, never 500."""
+    host_id = database.host_id
+
+    _per_request_sessions(app_instance, database)
+    async with _per_request_client(app_instance) as http_client:
+        created, deleted = await asyncio.gather(
+            http_client.request(
+                "POST",
+                f"/api/v1/hosts/{host_id}/log-sources",
+                json={"name": "app", "path": "/var/log/app.log", "allowed_root": "/var/log"},
+                headers=admin_headers,
+            ),
+            http_client.request("DELETE", f"/api/v1/hosts/{host_id}", headers=admin_headers),
+        )
+
+    assert deleted.status_code == 204, deleted.text
+    assert created.status_code in {201, 404}, (
+        f"expected the created source or not_found, got {created.status_code}: {created.text}"
+    )
+    if created.status_code == 404:
+        _assert_host_not_found(created, host_id)
+    else:
+        assert list(created.json()) == ["source"]
+
+    assert await _count_host_rows(database, Host, Host.id, host_id) == 0
+    assert await _count_host_rows(database, LogSource, LogSource.host_id, host_id) == 0
+
+
+async def test_a_log_source_update_overlapping_a_host_delete_answers_200_or_404_never_500(
+    app_instance: FastAPI,
+    database: _Database,
+    admin_headers: dict[str, str],
+) -> None:
+    """An update whose host is deleted underneath it answers its source or not_found, never 500."""
+    host_id = database.host_id
+    source_id = await _log_source(database)
+
+    _per_request_sessions(app_instance, database)
+    async with _per_request_client(app_instance) as http_client:
+        updated, deleted = await asyncio.gather(
+            http_client.request(
+                "PATCH",
+                f"/api/v1/hosts/{host_id}/log-sources/{source_id}",
+                json={"enabled": False},
+                headers=admin_headers,
+            ),
+            http_client.request("DELETE", f"/api/v1/hosts/{host_id}", headers=admin_headers),
+        )
+
+    assert deleted.status_code == 204, deleted.text
+    assert updated.status_code in {200, 404}, (
+        f"expected the updated source or not_found, got {updated.status_code}: {updated.text}"
+    )
+    if updated.status_code == 404:
+        _assert_host_not_found(updated, host_id)
+    else:
+        assert list(updated.json()) == ["source"]
+        assert updated.json()["source"]["enabled"] is False
+
+    assert await _count_host_rows(database, Host, Host.id, host_id) == 0
+    assert await _count_host_rows(database, LogSource, LogSource.host_id, host_id) == 0
+
+
+async def test_a_service_check_insert_overlapping_a_host_delete_answers_201_or_404_never_500(
+    app_instance: FastAPI,
+    database: _Database,
+    admin_headers: dict[str, str],
+) -> None:
+    """A check insert whose host is deleted underneath it answers its check or 404, never 500."""
+    host_id = database.host_id
+
+    _per_request_sessions(app_instance, database)
+    async with _per_request_client(app_instance) as http_client:
+        created, deleted = await asyncio.gather(
+            http_client.request(
+                "POST",
+                f"/api/v1/hosts/{host_id}/service-checks",
+                json={"kind": "tcp", "target": "10.0.0.5", "port": 5432},
+                headers=admin_headers,
+            ),
+            http_client.request("DELETE", f"/api/v1/hosts/{host_id}", headers=admin_headers),
+        )
+
+    assert deleted.status_code == 204, deleted.text
+    assert created.status_code in {201, 404}, (
+        f"expected the created check or not_found, got {created.status_code}: {created.text}"
+    )
+    if created.status_code == 404:
+        _assert_host_not_found(created, host_id)
+    else:
+        assert list(created.json()) == ["check"]
+
+    assert await _count_host_rows(database, Host, Host.id, host_id) == 0
+    assert await _count_host_rows(database, ServiceCheck, ServiceCheck.host_id, host_id) == 0
+
+
+async def test_a_service_check_update_overlapping_a_host_delete_answers_200_or_404_never_500(
+    app_instance: FastAPI,
+    database: _Database,
+    admin_headers: dict[str, str],
+) -> None:
+    """A check update whose host is deleted underneath it answers its check or 404, never 500."""
+    host_id = database.host_id
+    check_id = await _service_check(database)
+
+    _per_request_sessions(app_instance, database)
+    async with _per_request_client(app_instance) as http_client:
+        updated, deleted = await asyncio.gather(
+            http_client.request(
+                "PATCH",
+                f"/api/v1/hosts/{host_id}/service-checks/{check_id}",
+                json={"interval_seconds": 120},
+                headers=admin_headers,
+            ),
+            http_client.request("DELETE", f"/api/v1/hosts/{host_id}", headers=admin_headers),
+        )
+
+    assert deleted.status_code == 204, deleted.text
+    assert updated.status_code in {200, 404}, (
+        f"expected the updated check or not_found, got {updated.status_code}: {updated.text}"
+    )
+    if updated.status_code == 404:
+        _assert_host_not_found(updated, host_id)
+    else:
+        assert list(updated.json()) == ["check"]
+        assert updated.json()["check"]["interval_seconds"] == 120
+
+    assert await _count_host_rows(database, Host, Host.id, host_id) == 0
+    assert await _count_host_rows(database, ServiceCheck, ServiceCheck.host_id, host_id) == 0
+
+
+async def test_a_service_check_delete_overlapping_a_host_delete_answers_204_or_404_never_500(
+    app_instance: FastAPI,
+    database: _Database,
+    admin_headers: dict[str, str],
+) -> None:
+    """A check delete whose host is deleted underneath it answers 204 or not_found, never 500."""
+    host_id = database.host_id
+    check_id = await _service_check(database)
+
+    _per_request_sessions(app_instance, database)
+    async with _per_request_client(app_instance) as http_client:
+        removed, deleted = await asyncio.gather(
+            http_client.request(
+                "DELETE",
+                f"/api/v1/hosts/{host_id}/service-checks/{check_id}",
+                headers=admin_headers,
+            ),
+            http_client.request("DELETE", f"/api/v1/hosts/{host_id}", headers=admin_headers),
+        )
+
+    assert deleted.status_code == 204, deleted.text
+    assert removed.status_code in {204, 404}, (
+        f"expected 204 or not_found, got {removed.status_code}: {removed.text}"
+    )
+    if removed.status_code == 404:
+        _assert_host_not_found(removed, host_id)
+    else:
+        assert removed.content == b""
+
+    assert await _count_host_rows(database, Host, Host.id, host_id) == 0
+    assert await _count_host_rows(database, ServiceCheck, ServiceCheck.host_id, host_id) == 0
 
 
 # ------------------------------------------------------------------- store outage

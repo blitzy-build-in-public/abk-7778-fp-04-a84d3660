@@ -22,7 +22,9 @@ This suite pins that both do, and that handing them off changed nothing else:
   refused before any verification runs; a host whose status an administrator set to
   ``disabled`` is refused the same ``401`` before any verification runs and without a failure
   being counted or anything committed; and the fifth consecutive failure commits the durable
-  revocation — ``revoked_at`` set on the token row and the host moved to ``auth_failed``.
+  revocation — ``revoked_at`` set on the token row and the host moved to ``auth_failed`` — as
+  two ``UPDATE`` statements rather than as attribute writes on the unlocked rows the gate
+  loaded, which a host delete inside the verification window would turn into StaleDataError.
 * **The browser-socket gate behaves as before.** A live session whose ``refresh_hash`` matches
   the cookie's secret returns the active user; each of the seven refusal causes still returns
   ``None``, and only the two that need the digest reach it.
@@ -405,7 +407,16 @@ async def test_an_unusable_agent_credential_is_refused_before_any_query(
 async def test_the_fifth_consecutive_failure_commits_the_revocation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The failure that reaches the threshold revokes the token row and marks the host."""
+    """The failure that reaches the threshold revokes the token row and marks the host.
+
+    Both halves go out as ``UPDATE`` statements, not as attribute writes on the rows the
+    gate loaded: those two rows are read without a row lock and the verification between
+    that read and this write lets the loop serve other requests, so a host delete can
+    remove them in the window. An attribute write would then flush an ``UPDATE`` matching
+    no row and SQLAlchemy would raise ``StaleDataError``, which the API answers
+    ``500 internal_error`` where the refusal owes a ``401`` (plan 0.4.2). The host row is
+    written first and the token row second, the order ``delete_host`` claims them in.
+    """
     loop_thread = threading.get_ident()
     recorded: list[tuple[str, int, tuple[Any, ...]]] = []
     ticks: list[int] = []
@@ -425,9 +436,20 @@ async def test_the_fifth_consecutive_failure_commits_the_revocation(
     assert all(ident != loop_thread for _name, ident, _args in recorded)
     assert ticks == [1]
     assert auth_failures.failures(HOST_ID) == MAX_AUTH_FAILURES
-    assert token_row.revoked_at is not None
-    assert host.status == "auth_failed"
     assert session.commits == 1, "the revocation is committed before the refusal is raised"
+    assert token_row.revoked_at is None, "the loaded row is not dirtied for a flush"
+    assert host.status == "up", "the loaded row is not dirtied for a flush"
+
+    _select, host_write, token_write = session.statements
+    assert host_write.table.name == "hosts"
+    assert host_write.compile().params == {"id_1": HOST_ID, "status": "auth_failed"}
+    assert token_write.table.name == "host_tokens"
+    token_params = token_write.compile().params
+    assert token_params["host_id_1"] == HOST_ID
+    assert isinstance(token_params["revoked_at"], datetime)
+    assert "revoked_at IS NULL" in str(token_write), (
+        "the guard keeps the first revocation's instant when two requests revoke at once"
+    )
 
 
 # --- The browser-socket gate ------------------------------------------------------

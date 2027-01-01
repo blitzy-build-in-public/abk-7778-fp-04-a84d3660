@@ -7,10 +7,11 @@ of dropped — a ``command`` on a deploy request, a ``request_id`` on a deployme
 lives in ``job_runs``, never on ``deployments``) and a ``seq`` or ``ts`` on a stream frame. A
 target's ``repo_path`` and ``compose_file`` are absolute normalised paths with no ``..`` segment
 and no NUL byte, and ``app.security.allowlist`` stays the one definition of both shapes. Every
-stored member of a target — the two path members plus ``remote``, ``branch`` and a compose
-``service_name`` — is also held to the shared stored-text rule
-(``app.schemas.common.validated_text``): no C0 control other than TAB and ESC, no DEL and no
-unpaired surrogate, refused under the member that carried it.
+stored member of a target — ``repo_path``, ``compose_file``, ``remote``, ``branch`` and
+``service_name`` whichever restart path it names — is held to the target stored-text rule
+before any other check: a NUL byte, any C0 control (TAB and ESC included), a DEL or an
+unpaired surrogate is refused under the member that carried it, so a NUL byte answers ``422``
+naming the member rather than the allowlist's ``400``.
 ``service_kind`` picks one of the two configured restart argv forms: ``compose`` requires a compose
 file, ``systemd`` refuses one and holds its single unit name to the unit-name alphabet, so a compose
 service name is bounded in length but not held to that alphabet. A commit sha is 40 lower-case hex
@@ -75,7 +76,6 @@ _COMPOSE_FILE_REQUIRED_RULE = (
 )
 _COMPOSE_FILE_REFUSED_RULE = "compose_file applies only when service_kind is 'compose'"
 _REPO_PATH_RULE = "repository path must be absolute and contain no '..' segment"
-_NUL_BYTE_RULE = "value must not contain a NUL byte"
 _REPO_PATH_TEXT_RULE = "repo_path must not contain control characters or unpaired surrogates"
 _COMPOSE_FILE_TEXT_RULE = "compose_file must not contain control characters or unpaired surrogates"
 _REMOTE_TEXT_RULE = "remote must not contain control characters or unpaired surrogates"
@@ -264,7 +264,6 @@ def test_target_create_normalises_an_absolute_repo_path(repo_path: str, expected
         pytest.param("", _REPO_PATH_RULE, id="empty"),
         pytest.param("/srv/../etc", _REPO_PATH_RULE, id="traversal"),
         pytest.param("/srv/app/..", _REPO_PATH_RULE, id="trailing-traversal"),
-        pytest.param("/srv/app\x00", _NUL_BYTE_RULE, id="nul-byte"),
     ],
 )
 def test_target_create_refuses_a_repo_path_that_is_not_an_absolute_normalised_path(
@@ -299,7 +298,6 @@ def test_compose_file_is_normalised_like_the_checkout_path() -> None:
         pytest.param("docker-compose.yml", _REPO_PATH_RULE, id="relative"),
         pytest.param("/srv/app/../etc/compose.yml", _REPO_PATH_RULE, id="traversal"),
         pytest.param("", _REPO_PATH_RULE, id="empty"),
-        pytest.param("/srv/app/docker-compose.yml\x00", _NUL_BYTE_RULE, id="nul-byte"),
     ],
 )
 def test_compose_file_is_held_to_the_repo_path_shape(compose_file: str, rule: str) -> None:
@@ -313,7 +311,10 @@ def test_compose_file_is_held_to_the_repo_path_shape(compose_file: str, rule: st
 @pytest.mark.parametrize(
     "repo_path",
     [
+        pytest.param("/srv/app\x00", id="nul-byte"),
         pytest.param("/srv/ap\x07p", id="bell"),
+        pytest.param("/srv/ap\tp", id="tab"),
+        pytest.param("/srv/ap\x1bp", id="esc"),
         pytest.param("/srv/app\n", id="newline"),
         pytest.param("/srv/app\x1f", id="unit-separator"),
         pytest.param("/srv/app\x7f", id="del"),
@@ -323,11 +324,12 @@ def test_compose_file_is_held_to_the_repo_path_shape(compose_file: str, rule: st
 def test_target_create_refuses_a_repo_path_the_store_cannot_hold(repo_path: str) -> None:
     """``deployment_targets.repo_path`` is a ``text`` column written verbatim and pushed on.
 
-    ``validate_repo_path`` judges the path's shape alone, so the C0 controls and DEL it leaves
-    through were stored and then rendered back to the dashboard and sent to the agent in a
-    ``config.sync`` frame, and a lone surrogate no UTF-8 encoding can carry reached the driver.
-    The allowlist decides the path's shape first and the stored-text rule then refuses the
-    value under the member that carried it.
+    ``validate_repo_path`` judges the path's shape alone, so the NUL byte, the C0 controls and
+    DEL it leaves through were stored and then rendered back to the dashboard and sent to the
+    agent in a ``config.sync`` frame, and a lone surrogate no UTF-8 encoding can carry reached
+    the driver. The target stored-text rule therefore runs first, turning every one of them —
+    a NUL byte, TAB and ESC included — into a ``422`` naming ``repo_path``; the allowlist's
+    shape check then judges the text that passed.
     """
     with pytest.raises(ValidationError) as excinfo:
         DeploymentTargetCreate.model_validate(_target_payload(repo_path=repo_path))
@@ -340,7 +342,10 @@ def test_target_create_refuses_a_repo_path_the_store_cannot_hold(repo_path: str)
 @pytest.mark.parametrize(
     "compose_file",
     [
+        pytest.param("/srv/app/docker-compose.yml\x00", id="nul-byte"),
         pytest.param("/srv/app/docker-compose\x07.yml", id="bell"),
+        pytest.param("/srv/app/docker-compose\t.yml", id="tab"),
+        pytest.param("/srv/app/docker-compose\x1b.yml", id="esc"),
         pytest.param("/srv/app/docker-compose.yml\n", id="newline"),
         pytest.param("/srv/app/docker-compose\x7f.yml", id="del"),
         pytest.param("/srv/app/docker-compose\ud800.yml", id="lone-surrogate"),
@@ -363,12 +368,10 @@ def test_compose_file_refuses_text_the_store_cannot_hold(compose_file: str) -> N
         pytest.param("/srv/café", id="accented-latin"),
         pytest.param("/srv/東京", id="cjk"),
         pytest.param("/srv/deployed 🚀", id="astral-emoji"),
-        pytest.param("/srv/ap\tp", id="tab-passes-the-shared-rule"),
-        pytest.param("/srv/ap\x1bp", id="esc-passes-the-shared-rule"),
     ],
 )
 def test_target_create_accepts_a_path_of_storable_text(repo_path: str) -> None:
-    """The character rule refuses controls only: TAB, ESC, spaces, any script and emoji pass."""
+    """The character rule refuses controls only: spaces, any script and emoji pass."""
     target = DeploymentTargetCreate.model_validate(_target_payload(repo_path=repo_path))
 
     assert target.repo_path == repo_path
@@ -401,6 +404,12 @@ def test_a_refused_target_member_message_never_echoes_the_rejected_value() -> No
             _target_payload(branch="ma\x7fin"), "branch", _BRANCH_TEXT_RULE, id="branch-del"
         ),
         pytest.param(
+            _target_payload(remote="ori\tgin"), "remote", _REMOTE_TEXT_RULE, id="remote-tab"
+        ),
+        pytest.param(
+            _target_payload(branch="ma\x1bin"), "branch", _BRANCH_TEXT_RULE, id="branch-esc"
+        ),
+        pytest.param(
             _compose_payload(service_name="we\x07b"),
             "service_name",
             _SERVICE_NAME_TEXT_RULE,
@@ -412,19 +421,39 @@ def test_a_refused_target_member_message_never_echoes_the_rejected_value() -> No
             _SERVICE_NAME_TEXT_RULE,
             id="compose-service-nul",
         ),
+        pytest.param(
+            _target_payload(service_name="de\x00mo"),
+            "service_name",
+            _SERVICE_NAME_TEXT_RULE,
+            id="systemd-service-nul",
+        ),
+        pytest.param(
+            _target_payload(service_name="de\x07mo"),
+            "service_name",
+            _SERVICE_NAME_TEXT_RULE,
+            id="systemd-service-bell",
+        ),
+        pytest.param(
+            _target_payload(service_name="nginx.service\n"),
+            "service_name",
+            _SERVICE_NAME_TEXT_RULE,
+            id="systemd-service-trailing-newline",
+        ),
     ],
 )
 def test_target_create_refuses_a_name_member_carrying_a_control_character(
     payload: dict[str, object], field: str, rule: str
 ) -> None:
-    """Every stored member of a target is held to the shared stored-text rule.
+    """Every stored member of a target is held to the target stored-text rule.
 
-    ``remote``, ``branch`` and a compose target's ``service_name`` are written verbatim into
-    ``deployment_targets`` and pushed to the agent in a ``config.sync`` frame, so a NUL byte
-    the driver refuses — or a C0 control and DEL the database would store and the dashboard
-    would render back — answers ``422`` naming the member that carried it. A systemd target's
-    ``service_name`` stays with ``app.security.allowlist.validate_unit_name``, whose closed
-    alphabet admits none of these characters.
+    ``remote``, ``branch`` and ``service_name`` — a compose service name or a systemd unit
+    name alike — are written verbatim into ``deployment_targets`` and pushed to the agent in
+    a ``config.sync`` frame, so a NUL byte the driver refuses, any C0 control (TAB and ESC
+    included) and DEL the database would store and the dashboard would render back, answers
+    ``422`` naming the member that carried it. The rule runs before every other check, so a
+    systemd service name is refused here before ``app.security.allowlist.validate_unit_name``
+    sees it; the unit alphabet still refuses what the text rule lets through — a space, ``;``,
+    ``/``, ``|`` or a non-ASCII character.
     """
     with pytest.raises(ValidationError) as excinfo:
         DeploymentTargetCreate.model_validate(payload)
@@ -535,7 +564,6 @@ def test_a_systemd_target_accepts_a_unit_name_of_the_published_alphabet(
         pytest.param("nginx service", id="space"),
         pytest.param("nginx;rm", id="semicolon"),
         pytest.param("nginx/unit", id="slash"),
-        pytest.param("nginx.service\n", id="trailing-newline"),
         pytest.param("nginx|unit", id="pipe"),
         pytest.param("nginx.service\u00e9", id="non-ascii"),
     ],

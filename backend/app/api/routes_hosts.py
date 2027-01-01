@@ -429,12 +429,17 @@ async def _get_host(session: AsyncSession, host_id: str, *, for_update: bool = F
     well-formed id that names no row answers ``404 not_found``.
 
     ``for_update`` claims the row for the rest of the transaction. ``delete_host``,
-    ``update_host`` and ``rotate_agent_token`` take it, because each one destroys or
-    writes the host row or a row a host delete cascades: a request that claims the same
-    row while the first is still working waits here, and once the first commits, a row
-    it removed leaves nothing to lock — the same ``404 not_found`` a request that came
-    too late answers. Every read-only caller reads the row without a lock, so a delete
-    never blocks a read past the statement itself.
+    ``update_host`` and ``rotate_agent_token`` take it, and so do the five host-subresource
+    writers ``create_log_source``, ``update_log_source``, ``create_service_check``,
+    ``update_service_check`` and ``delete_service_check``, because each one destroys or
+    writes the host row or a row a host delete cascades — the ``log_sources`` and
+    ``service_checks`` rows those writers insert, update and delete carry an ``ON DELETE
+    CASCADE`` foreign key to ``hosts.id``: a request that claims the same row while the first
+    is still working waits here, and once the first commits, a row it removed leaves nothing
+    to lock — the same ``404 not_found`` a request that came too late answers, where a write
+    meeting a row the cascade has removed would raise ``StaleDataError`` or an integrity error
+    and answer ``500 internal_error``. Every read-only caller reads the row without a lock,
+    so a delete never blocks a read past the statement itself.
     """
     host_id = validated_host_id(host_id)
     statement = select(Host).where(Host.id == host_id)
@@ -1676,7 +1681,7 @@ async def create_log_source(
     the host simply has not read yet. The stored source is answered under
     ``source``, as plan 0.7.3 publishes it.
     """
-    host = await _get_host(session, id)
+    host = await _get_host(session, id, for_update=True)
     clash = (
         await session.execute(
             select(LogSource.id).where(
@@ -1735,7 +1740,7 @@ async def update_log_source(
     un-appliable source is what lets the rest of the host's configuration apply
     again.
     """
-    host = await _get_host(session, id)
+    host = await _get_host(session, id, for_update=True)
     source = (
         await session.execute(
             select(LogSource).where(LogSource.id == sid, LogSource.host_id == host.id)
@@ -1814,7 +1819,7 @@ async def create_service_check(
 
     The stored check is answered under ``check``, as plan 0.7.3 publishes it.
     """
-    host = await _get_host(session, id)
+    host = await _get_host(session, id, for_update=True)
     check = ServiceCheck(
         host_id=host.id,
         kind=body.kind,
@@ -1846,7 +1851,7 @@ async def update_service_check(
     check can never end up ``tcp`` without a port (the rule its schema states).
     The edited check is answered under ``check``, as plan 0.7.3 publishes it.
     """
-    host = await _get_host(session, id)
+    host = await _get_host(session, id, for_update=True)
     check = (
         await session.execute(
             select(ServiceCheck).where(ServiceCheck.id == cid, ServiceCheck.host_id == host.id)
@@ -1896,7 +1901,7 @@ async def delete_service_check(
     _actor: deps.AdminDep,
 ) -> Response:
     """Remove one health check and push the host's configuration to its agent."""
-    host = await _get_host(session, id)
+    host = await _get_host(session, id, for_update=True)
     check = (
         await session.execute(
             select(ServiceCheck).where(ServiceCheck.id == cid, ServiceCheck.host_id == host.id)

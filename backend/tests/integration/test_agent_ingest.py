@@ -21,7 +21,8 @@ The plan items this module proves:
   still written at their original ``collected_at``, because after a storage outage the
   retry is that window's only chance to reach InfluxDB.
 * **0.4.2 revocation** — five consecutive authentication failures revoke the host's token
-  and set ``hosts.status = 'auth_failed'``.
+  and set ``hosts.status = 'auth_failed'``, and a revocation whose host is deleted while
+  the digest runs still answers the uniform ``401`` rather than ``500 internal_error``.
 * **0.7.3 scheme separation** — agent routes accept only agent tokens and dashboard routes
   accept only access JWTs, in both directions.
 * **0.4.4 log ingest** — ``POST /api/v1/agent/logs`` writes into today's day partition,
@@ -49,9 +50,11 @@ current UTC day once), and the pair of instants bracketing the one request whose
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-from collections.abc import Callable, Mapping, Sequence
+import threading
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -59,7 +62,8 @@ from typing import Any
 import httpx
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 import app.api.deps as deps_module
 from app.db.models import (
@@ -72,9 +76,11 @@ from app.db.models import (
     LogEntry,
     NotificationDelivery,
 )
+from app.db.session import get_session
 from app.schemas.agent import AgentLogBatch, AgentLogLine, AgentReport
 from app.schemas.common import ErrorCode
 from app.security.ratelimit import Limiter
+from app.security.tokens import MAX_AUTH_FAILURES, auth_failures
 from app.services import alerting, ingest, logs
 from tests.conftest import TEST_ALERT_RECIPIENT, Clock, agent_headers, wrong_agent_headers
 
@@ -1101,6 +1107,107 @@ async def test_five_consecutive_failures_revoke_the_token_and_rotate_restores_in
     assert accepted.status_code == 202, accepted.text
     assert accepted.json() == {"accepted": True, "duplicate": False}
     assert (await read_host(db_session, host)).status == HostStatus.up.value
+
+
+# --------------------------------------------------------------------------------------
+# A revocation that overlaps a host delete
+# --------------------------------------------------------------------------------------
+#
+# The fifth consecutive failure writes the revocation in two halves: the host's
+# ``host_tokens`` row is revoked and ``hosts.status`` becomes ``auth_failed``. The verifier
+# loads those two rows without a row lock and then spends tens of milliseconds in argon2id
+# on a worker thread, so an administrator's ``DELETE /hosts/{id}`` can commit inside that
+# window and take both rows with it (``hosts.id`` cascades, plan 0.7.2). A revocation
+# staged as ORM attribute writes would then flush an UPDATE matching no row, which
+# SQLAlchemy answers with StaleDataError and the API answers ``500 internal_error`` — an
+# authentication refusal reported as a server defect (plan 0.14.1). The refusal is the
+# uniform ``401`` whether or not the host still exists, because a deleted host's credential
+# can never authenticate again (plan 0.4.2).
+
+# How long the paused verification is held and how long the test waits for it to be
+# reached, in seconds. A bound rather than a wait: the handshake releases the verification
+# the moment the delete has committed, so a healthy run pays nothing and a broken one fails
+# rather than hanging the suite.
+_REVOCATION_PAUSE_SECONDS = 5.0
+
+
+async def test_a_revocation_overlapping_a_host_delete_answers_401_never_500(
+    client: httpx.AsyncClient,
+    app_instance: FastAPI,
+    db_engine: AsyncEngine,
+    admin_headers: dict[str, str],
+    make_host: Callable[..., Any],
+    make_report: Callable[..., AgentReport],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fifth wrong token whose host is deleted mid-digest answers 401, never a 500.
+
+    The delete commits while the agent's argon2id verification is held on its worker
+    thread — the window in which the credential's rows are loaded but not yet revoked — and
+    the refusal that follows is still the one ``401``: an authentication answer, not
+    ``500 internal_error``.
+    """
+    host, _token = await make_host()
+    report = make_report(host, sequence=1)
+    for _ in range(MAX_AUTH_FAILURES - 1):
+        auth_failures.record_failure(host.id)
+
+    # One session per request: the shared application hands every request the test's one
+    # session, which would put the agent's request and the delete on one connection and one
+    # transaction, so the delete could not commit inside the paused verification.
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False)
+
+    async def _per_request_session() -> AsyncIterator[AsyncSession]:
+        """Yield one session per request, rolled back on any exception as ``get_session``."""
+        async with factory() as session:
+            try:
+                yield session
+            except BaseException:
+                await session.rollback()
+                raise
+
+    app_instance.dependency_overrides[get_session] = _per_request_session
+
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    original_verify = deps_module.verify_agent_token
+
+    def _gated_verify(token: str, token_hash: str) -> bool:
+        """Signal the pause, wait to be released, then verify the presented token."""
+        loop.call_soon_threadsafe(entered.set)
+        if not release.wait(timeout=_REVOCATION_PAUSE_SECONDS):
+            raise AssertionError("the test never released the paused token verification")
+        return original_verify(token, token_hash)
+
+    monkeypatch.setattr(deps_module, "verify_agent_token", _gated_verify)
+
+    task = asyncio.create_task(post_report(client, host, report, wrong_agent_headers(host)))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=_REVOCATION_PAUSE_SECONDS)
+        deleted = await client.request("DELETE", f"{HOSTS_PATH}/{host.id}", headers=admin_headers)
+    finally:
+        release.set()
+        refused = await asyncio.wait_for(task, timeout=_REVOCATION_PAUSE_SECONDS)
+
+    assert deleted.status_code == 204, deleted.text
+    assert_error_envelope(
+        refused,
+        status_code=401,
+        code=ErrorCode.unauthorized,
+        message=AGENT_UNAUTHORIZED_MESSAGE,
+    )
+    assert auth_failures.failures(host.id) == MAX_AUTH_FAILURES
+    # The delete committed the cascade: the host row and its token row are both gone, so
+    # there was nothing left for the revocation to write.
+    async with db_engine.connect() as probe:
+        hosts_left = await probe.scalar(
+            sa.select(sa.func.count()).select_from(Host).where(Host.id == host.id)
+        )
+        tokens_left = await probe.scalar(
+            sa.select(sa.func.count()).select_from(HostToken).where(HostToken.host_id == host.id)
+        )
+    assert (hosts_left, tokens_left) == (0, 0)
 
 
 async def test_the_host_id_header_is_required_and_must_name_the_tokens_own_host(

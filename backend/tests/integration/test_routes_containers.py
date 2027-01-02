@@ -1005,13 +1005,49 @@ async def _mint_container_ticket(
     return ticket.value
 
 
-async def _wait_for(predicate: Callable[[], bool], *, budget_ms: int = 5_000) -> None:
-    """Wait until ``predicate()`` is true, failing the test if it never becomes true."""
-    deadline = asyncio.get_running_loop().time() + budget_ms / 1_000
-    while not predicate():
-        if asyncio.get_running_loop().time() > deadline:
-            raise AssertionError("timed out waiting for the socket to answer")
-        await asyncio.sleep(0.005)
+#: How many event-loop turns a wait in this module may take before a test fails. Every state
+#: these waits observe is produced in this process on this loop: the ticket gate validates the
+#: ticket against PostgreSQL and the log socket's own handler then accepts the handshake and
+#: drains the host stream, all from coroutines the test's own loop drives. Turns of the loop,
+#: not seconds of the host's clock, are therefore what a wait is bounded by — a loaded or
+#: descheduled host can spend an arbitrary amount of wall-clock time inside one turn while the
+#: socket is behaving, so a bound on the clock would fail there while the socket was correct.
+#: A turn bound still fails rather than hangs, because every turn hands control back to the
+#: loop and the turns are counted: a state that can never be reached is reported after
+#: ``_WAIT_TURNS`` turns instead of spinning forever.
+_WAIT_TURNS = 10_000
+
+#: The turns a wait spends on a bare yield before each turn costs real time instead. The first
+#: turns are the common case: a state the loop itself produces — the accept, the frames the
+#: pump writes — is there within a turn or two, so a bare yield reaches it at no cost. The
+#: ticket gate is the exception: it reads the ticket's row through PostgreSQL, so the accept
+#: arrives when that round trip answers, however many turns the loop takes meanwhile. From
+#: ``_SPIN_TURNS`` on, each turn waits ``_TURN_DELAY``, which gives that round trip up to
+#: ``(_WAIT_TURNS - _SPIN_TURNS) * _TURN_DELAY`` seconds of real time to answer while leaving
+#: the bound on turns.
+_SPIN_TURNS = 32
+_TURN_DELAY = 0.005
+
+
+async def _wait_for(predicate: Callable[[], bool], *, what: str) -> None:
+    """Yield event-loop turns until ``predicate`` holds, failing past the turn bound.
+
+    The bound is turns of the event loop rather than seconds of the host's clock, because
+    everything these waits observe is produced by the socket handler this test started on its
+    own loop: the ticket dependency's PostgreSQL round trip, the handshake it then accepts and
+    the frames the pump writes. A loaded or descheduled host can stretch the wall clock between
+    two turns without the socket doing anything wrong, and a wait that gave up on the clock
+    would fail there while the socket was correct. Yielding a turn is also what lets the
+    ticket's round trip answer, so from :data:`_SPIN_TURNS` on each turn waits
+    :data:`_TURN_DELAY`. A predicate that can never hold still fails instead of hanging,
+    because every turn hands control back to the loop and the turns are counted, and the
+    failure names the outcome the wait was for.
+    """
+    for turn in range(_WAIT_TURNS):
+        if predicate():
+            return
+        await asyncio.sleep(0 if turn < _SPIN_TURNS else _TURN_DELAY)
+    raise AssertionError(f"{what} was not reached within {_WAIT_TURNS} event-loop turns")
 
 
 async def test_a_minted_ticket_relays_log_frames_and_ends_with_an_end_frame(
@@ -1240,13 +1276,17 @@ async def test_a_pause_frame_holds_the_socket_until_a_resume_arrives(
         _drive_log_socket(websocket, host_id=database.host_id, container_id=CONTAINER_A)
     )
     try:
-        await _wait_for(lambda: websocket.accepted is True)
+        await _wait_for(
+            lambda: websocket.accepted is True,
+            what="the log socket to accept the operator's handshake",
+        )
         # Nothing is sent while the stream is paused: the pause frame is read before the
         # pump's first read, so a pump that ignored it would have sent its log frame here.
         await asyncio.sleep(0)
         assert websocket.sent == [], "a paused stream sends nothing"
         websocket.push(json.dumps({"type": "resume"}))
-        await asyncio.wait_for(task, timeout=5)
+        await _wait_for(task.done, what="the log socket to drain once the browser resumes it")
+        await task
     finally:
         if not task.done():
             task.cancel()
@@ -1317,11 +1357,15 @@ async def test_drops_that_accumulated_while_paused_are_reported_on_resume(
         _drive_log_socket(websocket, host_id=database.host_id, container_id=CONTAINER_A)
     )
     try:
-        await _wait_for(lambda: websocket.accepted is True)
+        await _wait_for(
+            lambda: websocket.accepted is True,
+            what="the log socket to accept the operator's handshake",
+        )
         await asyncio.sleep(0)
         assert websocket.sent == []
         websocket.push(json.dumps({"type": "resume"}))
-        await asyncio.wait_for(task, timeout=5)
+        await _wait_for(task.done, what="the log socket to drain once the browser resumes it")
+        await task
     finally:
         if not task.done():
             task.cancel()

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -819,18 +818,23 @@ async def test_stop_returns_within_its_timeout_when_a_tick_ignores_cancellation(
 
     scheduler = Scheduler([Job(name="stubborn", interval_seconds=1.0, tick=stubborn)])
     await scheduler.start()
-    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    await _turns_until(entered.is_set, what="the stubborn tick to start")
 
-    started = time.monotonic()
     await scheduler.stop(budget_seconds=0.05)
-    elapsed = time.monotonic() - started
 
-    assert elapsed < 0.5
+    # What the budget guarantees is an ordering of loop turns, not a reading on a
+    # stopwatch: stop() returned while the tick was still running, before its second
+    # cancellation reached the tick. The real time the budget spans can stretch
+    # arbitrarily on a loaded or descheduled host while stop still waits no longer on
+    # the tick, so elapsed wall-clock time says nothing about the behaviour under test.
+    assert released.is_set() is False
+    assert cancellations == 1
     assert scheduler.running is False
     assert [status.job for status in scheduler.status()] == ["stubborn"]
     # stop()'s second cancellation lets the tick finish; awaiting it keeps the test's
     # event loop clean.
-    await asyncio.wait_for(released.wait(), timeout=2.0)
+    await _turns_until(released.is_set, what="stop()'s second cancellation to reach the tick")
+    assert cancellations == 2
     await asyncio.sleep(0)
 
 

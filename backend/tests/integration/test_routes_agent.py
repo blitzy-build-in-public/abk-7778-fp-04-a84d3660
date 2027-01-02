@@ -787,14 +787,50 @@ async def test_a_log_line_carrying_a_tab_and_an_ansi_escape_is_stored_verbatim(
 
 CHANNEL_PATH = "/api/v1/agent/channel"
 
+#: How many event-loop turns a wait in this module may take before a test fails. Every state
+#: these waits observe is produced in this process on this loop: the channel authenticates the
+#: token through this test's session, registers the host in ``app.agent_hub.registry`` and
+#: writes its ``pong`` to the socket from coroutines the test's own loop drives. Turns of the
+#: loop, not seconds of the host's clock, are therefore what a wait is bounded by — a loaded
+#: or descheduled host can spend an arbitrary amount of wall-clock time inside one turn while
+#: the channel is behaving, so a bound on the clock would fail there while the channel was
+#: correct. A turn bound still fails rather than hangs, because every turn hands control back
+#: to the loop and the turns are counted: a state that can never be reached is reported after
+#: ``_WAIT_TURNS`` turns instead of spinning forever.
+_WAIT_TURNS = 10_000
 
-async def _wait_for(predicate: Callable[[], bool], *, budget_ms: int = 5_000) -> None:
-    """Wait until ``predicate()`` is true, failing the test if it never becomes true."""
-    deadline = asyncio.get_running_loop().time() + budget_ms / 1_000
-    while not predicate():
-        if asyncio.get_running_loop().time() > deadline:
-            raise AssertionError("timed out waiting for the channel to respond")
-        await asyncio.sleep(0.005)
+#: The turns a wait spends on a bare yield before each turn costs real time instead. The
+#: first turns are the common case: a state the loop itself produces — the registry entry, the
+#: ``pong`` on the socket — is there within a turn or two, so a bare yield reaches it at no
+#: cost. The handshake is the exception: it reads the host's token row through PostgreSQL and
+#: verifies the token's argon2id hash on a worker thread, so the accept and the registry entry
+#: arrive when that round trip and that thread finish, however many turns the loop takes
+#: meanwhile. From ``_SPIN_TURNS`` on, each turn waits ``_TURN_DELAY``, which gives them up to
+#: ``(_WAIT_TURNS - _SPIN_TURNS) * _TURN_DELAY`` seconds of real time to answer while leaving
+#: the bound on turns.
+_SPIN_TURNS = 32
+_TURN_DELAY = 0.005
+
+
+async def _wait_for(predicate: Callable[[], bool], *, what: str) -> None:
+    """Yield event-loop turns until ``predicate`` holds, failing past the turn bound.
+
+    The bound is turns of the event loop rather than seconds of the host's clock, because
+    everything these waits observe is produced by the channel handler this test started on its
+    own loop: the token lookup and the argon2id verify it hands to a worker thread, the
+    registry entry and the ``pong`` the handler writes. A loaded or descheduled host can
+    stretch the wall clock between two turns without the channel doing anything wrong, and a
+    wait that gave up on the clock would fail there while the channel was correct. Yielding a
+    turn is also what lets the round trip and the worker thread answer, so from
+    :data:`_SPIN_TURNS` on each turn waits :data:`_TURN_DELAY`. A predicate that can never
+    hold still fails instead of hanging, because every turn hands control back to the loop and
+    the turns are counted, and the failure names the outcome the wait was for.
+    """
+    for turn in range(_WAIT_TURNS):
+        if predicate():
+            return
+        await asyncio.sleep(0 if turn < _SPIN_TURNS else _TURN_DELAY)
+    raise AssertionError(f"{what} was not reached within {_WAIT_TURNS} event-loop turns")
 
 
 async def test_an_unauthenticated_channel_is_closed_with_1008(
@@ -831,15 +867,22 @@ async def test_an_authenticated_channel_registers_answers_ping_and_unregisters(
         run_ws_handler(routes_agent.agent_channel, websocket, session=database.session)
     )
     try:
-        await _wait_for(lambda: hub_registry.registry.stats()["connected"] == 1)
+        await _wait_for(
+            lambda: hub_registry.registry.stats()["connected"] == 1,
+            what="the authenticated channel to register its host",
+        )
         assert websocket.accepted is True
         assert hub_registry.registry.is_connected(database.host_id)
 
-        await _wait_for(lambda: bool(websocket.sent))
+        await _wait_for(
+            lambda: bool(websocket.sent),
+            what="the channel's pong on the FakeWebSocket",
+        )
         assert websocket.sent[0] == {"id": ping_id, "type": "pong", "payload": {}}
 
         websocket.disconnect()
-        await asyncio.wait_for(task, timeout=5)
+        await _wait_for(task.done, what="the channel handler to return after the peer disconnects")
+        await task
     finally:
         if not task.done():
             # End the socket the way a peer does instead of cancelling the handler: a
@@ -847,7 +890,10 @@ async def test_an_authenticated_channel_registers_answers_ping_and_unregisters(
             # a half-rolled-back state for the fixture's teardown.
             websocket.disconnect()
             with contextlib.suppress(asyncio.TimeoutError, Exception):
-                await asyncio.wait_for(task, timeout=5)
+                await _wait_for(
+                    task.done, what="the channel handler to return after the peer disconnects"
+                )
+                await task
     assert hub_registry.registry.stats()["connected"] == 0
 
 

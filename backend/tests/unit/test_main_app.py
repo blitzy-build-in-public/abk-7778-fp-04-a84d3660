@@ -137,13 +137,35 @@ async def _request(
         return await client.request(method, path, json=payload, content=content, headers=headers)
 
 
-async def _wait_until(predicate: Callable[[], bool], *, within_seconds: float = 2.0) -> None:
-    """Poll ``predicate`` until it holds, failing the test if it never does."""
-    deadline = time.monotonic() + within_seconds
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("the expected outcome did not arrive in time")
-        await asyncio.sleep(0.002)
+# How many event-loop turns a wait in this module may take before a test fails. Everything
+# these tests wait for is produced in this process on this loop: ``Scheduler.start`` creates
+# one task per job, the task's first tick runs immediately, and the failed tick's
+# ``last_error`` lands on the job record ``Scheduler.status`` reads. Turns of the loop, not
+# seconds of the host's clock, are therefore what a wait is really bounded by: a loaded or
+# descheduled host can spend an arbitrary amount of wall-clock time inside one turn while the
+# application is behaving, so a bound on the clock would fail there while the tick was
+# correct. A turn bound still fails instead of hanging, because every turn hands control back
+# to the loop and the turns are counted; a state that can never be reached is reported after
+# _WAIT_TURNS turns.
+_WAIT_TURNS = 10_000
+
+
+async def _turns_until(predicate: Callable[[], bool], *, what: str) -> None:
+    """Yield event-loop turns until ``predicate`` holds, failing past the turn bound.
+
+    The bound is turns of the event loop rather than seconds of the host's clock, because
+    everything this module waits for is produced by this process: a loaded or descheduled
+    host can stretch the wall clock between two turns without the application doing
+    anything wrong, and a wait that gave up on the clock would fail there. A bare yield on
+    each turn is all the tick needs to run and record its failure, and it is also why a
+    predicate that can never hold fails instead of hanging: every turn hands control back
+    to the loop and the turns are counted.
+    """
+    for _ in range(_WAIT_TURNS):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError(f"{what} was not reached within {_WAIT_TURNS} event-loop turns")
 
 
 def _error_body(response: httpx.Response) -> dict[str, object]:
@@ -687,7 +709,10 @@ async def test_healthz_surfaces_a_failing_job_and_never_raises(
     idle_scheduler.register(Job(name="topology", interval_seconds=0.01, tick=broken))
     await idle_scheduler.start()
     try:
-        await _wait_until(lambda: idle_scheduler.status()[0].last_error is not None)
+        await _turns_until(
+            lambda: idle_scheduler.status()[0].last_error is not None,
+            what="the failing tick to reach the scheduler's job record",
+        )
     finally:
         await idle_scheduler.stop()
 

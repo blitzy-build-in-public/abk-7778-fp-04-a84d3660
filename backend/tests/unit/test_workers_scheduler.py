@@ -53,6 +53,28 @@ from app.workers.scheduler import (
     default_jobs,
 )
 
+# How many event-loop turns any wait in this module may take before a test fails. Everything
+# these tests wait for is produced in this process on this loop: ``Scheduler.start`` creates
+# one task per job, the task's first tick runs immediately, and every later tick follows the
+# job's own ``asyncio.sleep`` timer. Turns of the loop, not seconds of the host's clock, are
+# therefore what a wait is really bounded by: a loaded or descheduled host can spend an
+# arbitrary amount of wall-clock time inside one turn while the scheduler is behaving, so a
+# bound on the clock would fail there while the loop was correct. A turn bound still fails
+# instead of hanging, because every turn hands control back to the loop and the turns are
+# counted; a state that can never be reached is reported after _WAIT_TURNS turns.
+_WAIT_TURNS = 10_000
+
+# The turns spent on a bare yield before each turn of a wait costs real time instead. The
+# first turns are the common case: what a job's first, immediate tick produces — a tick
+# counter, a ``last_run_at``, a redacted ``last_error`` — is there within a turn or two, so
+# a bare yield reaches it at no cost. A later tick is the exception: the job's loop sleeps
+# out its interval on an asyncio timer, so the loop has to turn for that long in real time
+# before the tick can run. From _SPIN_TURNS on, each turn waits _TURN_DELAY, which gives a
+# job on the tests' 0.01 s interval up to (_WAIT_TURNS - _SPIN_TURNS) * _TURN_DELAY seconds
+# to run its later ticks while leaving the bound on turns.
+_SPIN_TURNS = 32
+_TURN_DELAY = 0.005
+
 # Assembled from parts so no credential-shaped literal sits in this file; the password
 # is what the failure text must lose before it reaches a log line or last_error.
 _DSN_PREFIX = "postgresql+asyncpg://fleetview:"
@@ -65,13 +87,24 @@ def _failing_dsn() -> str:
     return f"{_DSN_PREFIX}{_DSN_PASSWORD}{_DSN_SUFFIX}"
 
 
-async def _wait_until(predicate: Callable[[], bool], *, within_seconds: float = 2.0) -> None:
-    """Poll ``predicate`` until it holds, failing the test if it never does."""
-    deadline = time.monotonic() + within_seconds
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("the expected scheduler outcome did not arrive in time")
-        await asyncio.sleep(0.002)
+async def _turns_until(predicate: Callable[[], bool], *, what: str) -> None:
+    """Yield event-loop turns until ``predicate`` holds, failing past the turn bound.
+
+    The bound is turns of the event loop rather than seconds of the host's clock, because
+    everything these waits observe is produced by this process: a loaded or descheduled
+    host can stretch the wall clock between two turns without the scheduler doing anything
+    wrong, and a wait that gave up on the clock would fail there. The first turns are bare
+    yields, which reaches what a job's immediate first tick produces at no cost; from
+    :data:`_SPIN_TURNS` on each turn waits :data:`_TURN_DELAY` so a later tick, whose loop
+    is sleeping out its interval on an asyncio timer, can still arrive. A predicate that
+    can never hold fails instead of hanging, because each turn hands control back to the
+    loop and the turns are counted; ``what`` names the awaited outcome in that failure.
+    """
+    for turn in range(_WAIT_TURNS):
+        if predicate():
+            return
+        await asyncio.sleep(0 if turn < _SPIN_TURNS else _TURN_DELAY)
+    raise AssertionError(f"{what} was not reached within {_WAIT_TURNS} event-loop turns")
 
 
 async def _noop() -> None:
@@ -238,7 +271,10 @@ async def test_a_failing_housekeeping_tick_is_recorded_as_the_jobs_last_error(
     scheduler = Scheduler([Job(name=JOB_HOUSEKEEPING, interval_seconds=0.01, tick=tick)])
     await scheduler.start()
     try:
-        await _wait_until(lambda: scheduler.status()[0].last_error is not None)
+        await _turns_until(
+            lambda: scheduler.status()[0].last_error is not None,
+            what="the failed housekeeping tick's error on the scheduler's job record",
+        )
     finally:
         await scheduler.stop()
 
@@ -303,7 +339,10 @@ async def test_a_failing_uptime_closer_tick_is_recorded_as_the_jobs_last_error(
     scheduler = Scheduler([Job(name=JOB_UPTIME_CLOSER, interval_seconds=0.01, tick=tick)])
     await scheduler.start()
     try:
-        await _wait_until(lambda: scheduler.status()[0].last_error is not None)
+        await _turns_until(
+            lambda: scheduler.status()[0].last_error is not None,
+            what="the failed uptime-closer tick's error on the scheduler's job record",
+        )
     finally:
         await scheduler.stop()
 
@@ -371,7 +410,10 @@ async def test_a_degraded_influx_bootstrap_is_logged_and_leaves_the_job_without_
     with caplog.at_level(logging.WARNING, logger="app.workers.scheduler"):
         await scheduler.start()
         try:
-            await _wait_until(lambda: scheduler.status()[0].last_run_at is not None)
+            await _turns_until(
+                lambda: scheduler.status()[0].last_run_at is not None,
+                what="the degraded influx bootstrap tick to be recorded as the job's last run",
+            )
         finally:
             await scheduler.stop()
 
@@ -414,7 +456,10 @@ async def test_a_failing_tick_records_a_redacted_error_and_the_next_success_clea
     scheduler = Scheduler([Job(name="flaky", interval_seconds=0.01, tick=tick)])
     await scheduler.start()
     try:
-        await _wait_until(lambda: scheduler.status()[0].last_error is not None)
+        await _turns_until(
+            lambda: scheduler.status()[0].last_error is not None,
+            what="the failed tick's error on the scheduler's job record",
+        )
         failed = scheduler.status()[0]
 
         assert failed.job == "flaky"
@@ -425,7 +470,10 @@ async def test_a_failing_tick_records_a_redacted_error_and_the_next_success_clea
         assert "***" in failed.last_error
 
         failing = False
-        await _wait_until(lambda: scheduler.status()[0].last_error is None)
+        await _turns_until(
+            lambda: scheduler.status()[0].last_error is None,
+            what="the recovered tick to clear the job's last error",
+        )
         recovered = scheduler.status()[0]
 
         assert recovered.last_error is None
@@ -456,7 +504,10 @@ async def test_a_failing_job_never_stops_its_loop_or_its_sibling() -> None:
     )
     await scheduler.start()
     try:
-        await _wait_until(lambda: failures >= 3 and healthy >= 3)
+        await _turns_until(
+            lambda: failures >= 3 and healthy >= 3,
+            what="three failures and three healthy ticks to be recorded",
+        )
         by_name = {item.job: item for item in scheduler.status()}
 
         assert by_name["broken"].last_error is not None
@@ -726,7 +777,7 @@ async def test_stop_is_idempotent_and_keeps_the_last_outcome() -> None:
 
     scheduler = Scheduler([Job(name="fake", interval_seconds=0.01, tick=tick)])
     await scheduler.start()
-    await _wait_until(lambda: ticks >= 1)
+    await _turns_until(lambda: ticks >= 1, what="the job's first tick to run")
     await scheduler.stop()
 
     stopped = scheduler.status()
@@ -743,7 +794,7 @@ async def test_stop_is_idempotent_and_keeps_the_last_outcome() -> None:
 
     await scheduler.start()
     try:
-        await _wait_until(lambda: ticks > seen)
+        await _turns_until(lambda: ticks > seen, what="the restarted job's first tick to run")
         assert scheduler.running is True
     finally:
         await scheduler.stop()

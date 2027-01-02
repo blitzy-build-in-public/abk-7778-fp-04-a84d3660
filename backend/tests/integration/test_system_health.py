@@ -80,7 +80,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -194,6 +193,30 @@ _LOGGING_LOGGERS: tuple[str, ...] = settings_module._REDACTED_LOGGER_NAMES
 #: The members every component carries. ``workers`` adds its ``jobs`` list, which is why
 #: the shape check is a subset rather than an equality.
 _COMPONENT_MEMBERS = frozenset({"ok", "detail"})
+
+#: How many event-loop turns a wait in this module may take before a test fails. Every state
+#: these tests wait for is produced in this process on this loop: the scheduler stamps a job's
+#: first tick the moment it returns and records a raising tick's error on the job record
+#: ``Scheduler.status`` reads. Turns of the loop, not seconds of the host's clock, are
+#: therefore what a wait is bounded by — a loaded or descheduled host can spend an arbitrary
+#: amount of wall-clock time inside one turn while the application is behaving, so a bound on
+#: the clock would fail there while the tick was correct. A turn bound still fails rather than
+#: hangs, because every turn hands control back to the loop and the turns are counted: a
+#: state that can never be reached is reported after ``_WAIT_TURNS`` turns instead of
+#: spinning forever.
+_WAIT_TURNS = 10_000
+
+#: The turns a wait spends on a bare yield before each turn costs real time instead. The
+#: first turns are the common case: the two failing ticks these waits watch raise inside the
+#: loop, so their job record is stamped within a turn or two and a bare yield reaches it at no
+#: cost. The liveness tick is the exception: it opens a session through ``session_scope`` and
+#: queries PostgreSQL over the loop's sockets, so its rows arrive when the database answers,
+#: however many turns the loop takes meanwhile. From ``_SPIN_TURNS`` on, each turn waits
+#: ``_TURN_DELAY``, which gives that round trip up to
+#: ``(_WAIT_TURNS - _SPIN_TURNS) * _TURN_DELAY`` seconds of real time to answer while leaving
+#: the bound on turns.
+_SPIN_TURNS = 32
+_TURN_DELAY = 0.005
 
 
 @pytest.fixture(autouse=True)
@@ -361,20 +384,26 @@ def _error(response: httpx.Response) -> dict[str, Any]:
     return dict(error)
 
 
-async def _wait_for(predicate: Callable[[], bool], *, within_seconds: float = 5.0) -> None:
-    """Poll ``predicate`` until it holds, failing the test if it never does.
+async def _wait_for(predicate: Callable[[], bool], *, what: str) -> None:
+    """Yield event-loop turns until ``predicate`` holds, failing past the turn bound.
 
     The wait is for one in-process tick to return, never for a duration the test asserts
-    on: every assertion below reads state that exists only once the tick has completed,
-    and the deadline is a failure guard rather than a timing contract. Yielding to the
-    loop between polls is what lets the tick's task make progress — there is no sleep of
-    a fixed length anywhere in this module.
+    on: every assertion below reads state that exists only once the tick has completed.
+    The bound is turns of the event loop rather than seconds of the host's clock, because
+    everything these waits observe is produced by the tick tasks this test started on its
+    own loop: a loaded or descheduled host can stretch the wall clock between two turns
+    without the scheduler doing anything wrong, and a wait that gave up on the clock would
+    fail there while the tick was correct. Yielding a turn is also what lets the liveness
+    tick's database round trip answer, so from :data:`_SPIN_TURNS` on each turn waits
+    :data:`_TURN_DELAY`. A predicate that can never hold still fails instead of hanging,
+    because every turn hands control back to the loop and the turns are counted, and the
+    failure names the outcome the wait was for.
     """
-    deadline = time.monotonic() + within_seconds
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("the expected worker outcome did not arrive")
-        await asyncio.sleep(0.002)
+    for turn in range(_WAIT_TURNS):
+        if predicate():
+            return
+        await asyncio.sleep(0 if turn < _SPIN_TURNS else _TURN_DELAY)
+    raise AssertionError(f"{what} was not reached within {_WAIT_TURNS} event-loop turns")
 
 
 @asynccontextmanager
@@ -626,7 +655,8 @@ async def test_health_surfaces_a_failing_job_without_hiding_its_healthy_siblings
                 lambda: all(
                     job.last_run_at is not None or job.last_error is not None
                     for job in replacement.status()
-                )
+                ),
+                what="every job of the substituted scheduler to record its first tick",
             )
         finally:
             await replacement.stop()
@@ -859,7 +889,10 @@ async def test_healthz_never_publishes_a_job_error_that_names_a_dsn(
     async with _dispatcher_running(no_background_loops):
         await replacement.start()
         try:
-            await _wait_for(lambda: replacement.status()[0].last_error is not None)
+            await _wait_for(
+                lambda: replacement.status()[0].last_error is not None,
+                what="the failing topology tick's error on the scheduler's job record",
+            )
         finally:
             await replacement.stop()
         probe = await client.get(HEALTHZ_PATH)
@@ -914,7 +947,10 @@ async def test_health_reports_a_failed_channel_sweep_in_the_agent_channels_compo
     async with _dispatcher_running(no_background_loops):
         await replacement.start()
         try:
-            await _wait_for(lambda: replacement.status()[0].last_error is not None)
+            await _wait_for(
+                lambda: replacement.status()[0].last_error is not None,
+                what="the failed channel sweep's error on the scheduler's job record",
+            )
         finally:
             await replacement.stop()
         body = await _health(client, viewer_headers)

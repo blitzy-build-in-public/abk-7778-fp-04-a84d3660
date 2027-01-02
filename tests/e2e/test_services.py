@@ -21,6 +21,7 @@ the host node of ``GET /api/v1/topology``. The enrolled host is deleted when the
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from typing import Any
 
 from support import REPORT_INTERVAL_SECONDS, SEEDED_HOSTS, wait_for
@@ -36,6 +37,20 @@ EXPECTED_PROCESSES = {"nginx": "nginx", "redis": "redis-server"}
 # The topology snapshot is rebuilt every 30 s (plan 0.7.4), so a port that stopped being
 # reported takes at most one refresh to disappear; the bound allows two.
 TOPOLOGY_REFRESH_BOUND_SECONDS = 75.0
+
+# Health events are written only on a status change, so a simulated host whose nginx has
+# stayed ``ok`` since it was first seen records nothing at all while it stays that way: a
+# stack resumed from volumes more than a day old holds no transition inside a fixed
+# look-back, and the service's history begins at the instant it was first seen. That
+# instant is read from the service row and reached back past by this margin, so the
+# transitions the health endpoint answers do not depend on when the stack last started.
+HEALTH_HISTORY_MARGIN_SECONDS = 1.0
+
+
+def _history_start(first_seen_at: str) -> str:
+    """Return the ISO instant just before a service was first seen."""
+    seen = datetime.fromisoformat(first_seen_at)
+    return (seen - timedelta(seconds=HEALTH_HISTORY_MARGIN_SECONDS)).isoformat()
 
 
 def _services(admin: Any, host_id: str | None = None) -> list[dict[str, Any]]:
@@ -93,10 +108,16 @@ def test_service_health_history_answers_events(admin: Any) -> None:
     found = _by_signature(_services(admin, host["id"]))
     entry = found.get("nginx") or next(iter(found.values()), None)
     assert entry is not None, "sim-host-a reported no services at all"
-    service_id = int(entry["service"]["id"])
-    payload = admin.get(f"/services/{service_id}/health", params={"from": "-24h"})
+    service = entry["service"]
+    service_id = int(service["id"])
+    payload = admin.get(
+        f"/services/{service_id}/health", params={"from": _history_start(service["first_seen_at"])}
+    )
     events = payload["events"]
-    assert events, f"service {service_id} has no health event in the last day"
+    assert events, (
+        f"service {service_id} has no health event since it was first seen at "
+        f"{service['first_seen_at']!r}"
+    )
     for event in events:
         assert event["status"] in ("ok", "degraded", "down", "unknown"), (
             f"a health event carries status {event['status']!r}"

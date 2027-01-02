@@ -40,9 +40,9 @@ agent was never told about is answered by writing one more target, which pushes 
 whole target list again to its agent.
 
 Host actions are limited to thirty a minute per user (plan 0.7.3), and the whole suite spends
-one account's budget. A 429 is the server saying how long to wait, so that wait is honoured and
-the identical request presented again with the same idempotency key — the only wait in this
-module that is not a poll, and the reason a repeated run cannot fail on the budget it spent.
+one account's budget. The suite's client (``support.Api``) waits out a 429 by the server's own
+``Retry-After`` for every request this module presents, so each host action is presented once
+here and the ``request_id`` it carries keeps a replay harmless.
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from support import ApiResponse, WsClosed, WsTimeout, new_request_id, wait_for
+from support import WsClosed, WsTimeout, new_request_id, wait_for
 from websockets.exceptions import WebSocketException
 
 pytestmark = pytest.mark.e2e
@@ -98,15 +98,6 @@ _SHA = re.compile(r"^[0-9a-f]{40}$")
 # keeps a run's progress from being polled faster than the host works (plan 0.14.1).
 DEPLOY_TIMEOUT_SECONDS = 240.0
 POLL_INTERVAL_SECONDS = 2.0
-
-# Host actions are limited to thirty a minute per user (plan 0.7.3), and the whole suite
-# spends one account's budget: a module re-run inside the window, or a full run whose modules
-# sit next to each other, can meet a 429. The server says how long to wait, so the wait is
-# honoured and the same request presented again — with the same idempotency key, so a replay
-# can only return the deployment the first attempt created. The ceiling keeps a refusal from
-# holding a run longer than a minute and a half.
-RATE_LIMIT_WAIT_SECONDS = 90.0
-RATE_LIMIT_POLL_SECONDS = 1.0
 
 # The frame counts and statuses this module prints carry no payload and no credential
 # (plan 0.14.1): only shas, counts and statuses are ever echoed into the test output.
@@ -312,30 +303,9 @@ def _read_progress(
     return frames, f"WS /api/v1/deployments/{deployment_id}/stream", observed_running
 
 
-def _post_exchange(admin: Any, path: str, payload: dict[str, Any]) -> ApiResponse:
-    """POST one host action and return its exchange, waiting out a rate-limit window.
-
-    Every deploy, rollback and refused deploy in this module is a host action, which
-    plan 0.7.3 limits to thirty a minute per user. A 429 is the server saying how long to
-    wait, so the wait is honoured and the identical body presented again: the answer to a
-    refused attempt is not a deployment, and the key it carries makes a replay harmless.
-    """
-
-    def attempt() -> ApiResponse | None:
-        exchange = admin.call("POST", path, payload=payload)
-        return None if exchange.status == 429 else exchange
-
-    return wait_for(
-        attempt,
-        timeout=RATE_LIMIT_WAIT_SECONDS,
-        interval=RATE_LIMIT_POLL_SECONDS,
-        what=f"POST {path} to be accepted rather than rate limited",
-    )
-
-
 def _post_action(admin: Any, path: str, payload: dict[str, Any]) -> Any:
     """POST one host action that must be accepted, and return its decoded body."""
-    exchange = _post_exchange(admin, path, payload)
+    exchange = admin.call("POST", path, payload=payload)
     assert exchange.status in (200, 201, 202), (
         f"POST {path} answered {exchange.status}: {exchange.body!r}"
     )
@@ -866,8 +836,8 @@ def test_a_ref_carrying_shell_text_is_refused_before_any_row(admin: Any) -> None
             "creates one for each simulated host"
         )
     before = {int(row["id"]) for row in _rows(admin, host_id)}
-    exchange = _post_exchange(
-        admin,
+    exchange = admin.call(
+        "POST",
         "/deployments",
         payload={
             "host_id": host_id,
@@ -946,8 +916,8 @@ def test_a_checkout_outside_the_configured_root_is_refused_before_git(
 
     # Nothing was recorded to roll back to, so the API refuses the rollback rather than
     # guessing a commit (plan 0.7.3): 409 conflict.
-    refused = _post_exchange(
-        admin,
+    refused = admin.call(
+        "POST",
         f"/deployments/{failed['id']}/rollback",
         payload={"request_id": new_request_id()},
     )

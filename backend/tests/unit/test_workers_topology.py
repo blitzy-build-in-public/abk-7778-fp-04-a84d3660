@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -56,6 +55,18 @@ _ONE_TICK_CADENCE = 600.0
 _WORKER_LOGGER = "app.workers.topology_worker"
 _SCHEDULER_LOGGER = "app.workers.scheduler"
 
+# How many event-loop turns a wait in this module may take before a test fails. Everything
+# these tests wait for is produced in this process on this loop: ``Scheduler.start`` creates
+# one task per job, the task's first tick runs immediately, and the failed tick's
+# ``last_error`` lands on the job record ``Scheduler.status`` reads — the stubbed session and
+# refresh never leave the loop. Turns of the loop, not seconds of the host's clock, are
+# therefore what a wait is really bounded by: a loaded or descheduled host can spend an
+# arbitrary amount of wall-clock time inside one turn while the application is behaving, so a
+# bound on the clock would fail there while the tick was correct. A turn bound still fails
+# instead of hanging, because every turn hands control back to the loop and the turns are
+# counted; a state that can never be reached is reported after _WAIT_TURNS turns.
+_WAIT_TURNS = 10_000
+
 
 def _failing_dsn() -> str:
     """Return a DSN whose password redaction must replace with ``***``."""
@@ -75,13 +86,22 @@ def _cold_worker() -> AsyncIterator[None]:
     reset_topology_worker()
 
 
-async def _wait_until(predicate: Callable[[], bool], *, within_seconds: float = 2.0) -> None:
-    """Poll ``predicate`` until it holds, failing the test if it never does."""
-    deadline = time.monotonic() + within_seconds
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("the expected scheduler outcome did not arrive in time")
-        await asyncio.sleep(0.002)
+async def _turns_until(predicate: Callable[[], bool], *, what: str) -> None:
+    """Yield event-loop turns until ``predicate`` holds, failing past the turn bound.
+
+    The bound is turns of the event loop rather than seconds of the host's clock, because
+    everything these waits observe is produced by this process: a loaded or descheduled
+    host can stretch the wall clock between two turns without the scheduler doing anything
+    wrong, and a wait that gave up on the clock would fail there. A bare yield on each turn
+    is all the tick needs — the stubbed session and refresh answer without leaving the loop
+    — and it is also why a predicate that can never hold fails instead of hanging: every
+    turn hands control back to the loop and the turns are counted.
+    """
+    for _ in range(_WAIT_TURNS):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError(f"{what} was not reached within {_WAIT_TURNS} event-loop turns")
 
 
 @asynccontextmanager
@@ -235,7 +255,10 @@ async def test_a_failed_tick_reaches_the_scheduler_as_one_job_named_error_record
 
     await scheduler.start()
     try:
-        await _wait_until(lambda: scheduler.status()[0].last_error is not None)
+        await _turns_until(
+            lambda: scheduler.status()[0].last_error is not None,
+            what="the failed tick to reach the scheduler's job record",
+        )
         status = scheduler.status()[0]
     finally:
         await scheduler.stop()
@@ -264,7 +287,10 @@ async def test_the_scheduler_record_and_last_error_carry_no_dsn_password(
 
     await scheduler.start()
     try:
-        await _wait_until(lambda: scheduler.status()[0].last_error is not None)
+        await _turns_until(
+            lambda: scheduler.status()[0].last_error is not None,
+            what="the failing tick's error on the scheduler's job record",
+        )
         last_error = scheduler.status()[0].last_error
     finally:
         await scheduler.stop()

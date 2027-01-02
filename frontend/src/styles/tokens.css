@@ -1,0 +1,348 @@
+/*
+ * Fleetview design tokens — the single source of values for the dashboard.
+ *
+ * Plan 0.6.3 (Token Mapping) and 0.6.5 (Compliance Summary):
+ *
+ * 1. This file and frontend/src/theme.ts are the ONLY places in the repository where a
+ *    colour, space, radius, shadow or font value may be written; every component and
+ *    feature references one of these custom properties, never the value itself.
+ * 2. A value changed here is changed in frontend/src/theme.ts in the same commit; the two
+ *    must stay character-identical, including --fv-leading-normal (theme lineHeight.normal).
+ * 3. The four chart-series colours — --fv-chart-cpu: #38bdf8, --fv-chart-mem: #a78bfa,
+ *    --fv-chart-disk: #f59e0b, --fv-chart-net: #34d399 — are left open by plan 0.6.3, so
+ *    they were chosen here to be distinguishable from one another at 30-second point
+ *    density, safe for the common colour-vision deficiencies on the #0f172a dark surface,
+ *    and none equal to a status colour: the series are lighter and more saturated than the
+ *    status tones, and status is always carried by a badge plus its label, never by a
+ *    series colour alone (plan 0.7.5: a red badge always means something is wrong).
+ * 4. There is exactly one palette: no theme-attribute selector, no light variant and no
+ *    colour-scheme media override (plan 0.9.2).
+ * 5. These ten tokens are additive to plan 0.6.3: no value it fixes is changed, and every
+ *    0.6.3 row stands exactly as specified, including the four chart-series colours chosen
+ *    for its open chart-series row. This file and frontend/src/theme.ts are the design
+ *    record that carries the extension, one row per token — the custom property, its
+ *    value, the theme.ts key that mirrors it, what the token is used for and its contrast
+ *    rationale:
+ *    custom property            value    theme.ts key                 used for, contrast rationale
+ *    -------------------------  -------  ---------------------------  ---------------------------------
+ *    --fv-color-control         #020617  theme.colors.control         the form-control fill, one step
+ *                                                                     below --fv-color-surface, so a
+ *                                                                     field inside a panel has a well
+ *                                                                     of its own and stays distinct
+ *                                                                     from surface and from bg; text
+ *                                                                     #e2e8f0 measures 16.36:1 and
+ *                                                                     muted text #94a3b8 7.87:1 on it
+ *    --fv-color-critical-text   #f87171  theme.colors.criticalText    critical text on the dark
+ *                                                                     surfaces; 6.45:1 on bg, 5.29:1
+ *                                                                     on surface and 7.29:1 on
+ *                                                                     control, where the status fill
+ *                                                                     --fv-color-critical measures
+ *                                                                     2.76:1 on bg
+ *    --fv-color-warning-text    #fbbf24  theme.colors.warningText     warning text on the dark
+ *                                                                     surfaces; 10.69:1 on bg, 8.76:1
+ *                                                                     on surface and 12.08:1 on
+ *                                                                     control, where the status fill
+ *                                                                     --fv-color-warning measures
+ *                                                                     3.56:1 on bg; distinct from
+ *                                                                     every chart-series colour
+ *    --fv-color-link            #60a5fa  theme.colors.link            link text on the dark surfaces;
+ *                                                                     7.02:1 on bg, 5.75:1 on surface
+ *                                                                     and 7.93:1 on control, where the
+ *                                                                     brand fill --fv-color-primary
+ *                                                                     measures 2.83:1 on surface,
+ *                                                                     below the WCAG AA 4.5:1 minimum
+ *                                                                     for normal-size text
+ *    --fv-border-width          1px      theme.borderWidth            the rule width of a form
+ *                                                                     control's edge; a length rather
+ *                                                                     than a colour, so no contrast
+ *                                                                     ratio, and its own token because
+ *                                                                     a rule width is not a spacing
+ *                                                                     step: it keeps 1px out of
+ *                                                                     components (plan 0.6.3, 0.6.5)
+ *    --fv-font-weight-regular   400      theme.fontWeights.regular    the body and resting text weight
+ *                                                                     that carries no emphasis; a
+ *                                                                     weight is a unitless number, so
+ *                                                                     no contrast ratio, and it keeps
+ *                                                                     400 out of components (plan
+ *                                                                     0.6.3, 0.6.5)
+ *    --fv-font-weight-semibold  600      theme.fontWeights.semibold   the emphasised weight for the
+ *                                                                     active nav link, table headers,
+ *                                                                     the fleet total row and the
+ *                                                                     token-reveal warning; a unitless
+ *                                                                     number, so no contrast ratio,
+ *                                                                     and it keeps 600 out of
+ *                                                                     components (plan 0.6.3, 0.6.5)
+ *    --fv-outline-offset        2px      theme.outlineOffset.outward  the offset the global *:focus-visible ring is drawn at
+ *                                                                     outside the focused box; a length, so no contrast ratio,
+ *                                                                     and it keeps 2px out of components (plan 0.6.3, 0.6.5)
+ *    --fv-outline-offset-inset  -2px     theme.outlineOffset.inset    the inset twin of the global ring offset, for focusable
+ *                                                                     boxes a horizontal scroller would otherwise clip the ring
+ *                                                                     on; a length, so no contrast ratio (plan 0.6.3, 0.6.5)
+ *    --fv-tracking-wide         0.04em   theme.tracking.wide          the letter spacing of the uppercase table-header band; a
+ *                                                                     typographic tracking value, so no contrast ratio, and it
+ *                                                                     keeps 0.04em out of components (plan 0.6.3, 0.6.5)
+ * 6. Text contrast: the 4.5:1 floor is this design layer's own chosen constraint (WCAG AA for
+ *    normal-size text), not an AAP requirement — an accessibility audit is out of scope (plan
+ *    0.9.2), and this design record is where the rule lives. Every tone defined here for text
+ *    clears 4.5:1 on each dark surface it is drawn on — --fv-color-bg, --fv-color-surface and
+ *    --fv-color-control: --fv-color-text 14.48/11.87/16.36, --fv-color-text-muted
+ *    6.96/5.71/7.87, --fv-color-link 7.02/5.75/7.93, --fv-color-critical-text 6.45/5.29/7.29
+ *    and --fv-color-warning-text 10.69/8.76/12.08 (bg/surface/control). A search-hit fill
+ *    built as --fv-color-primary at 22% over --fv-color-surface keeps --fv-color-text at
+ *    9.7:1, above the same floor. A token change that takes any of these below 4.5:1 departs
+ *    from this design record.
+ */
+
+:root {
+  /* Brand */
+  --fv-color-primary: #2563eb;
+
+  /* Status — always used as a status signal, never as decoration */
+  --fv-color-success: #15803d;
+  --fv-color-warning: #b45309;
+  --fv-color-critical: #b91c1c;
+  --fv-color-neutral: #475569;
+
+  /* Surfaces */
+  --fv-color-bg: #0f172a;
+  --fv-color-surface: #1e293b;
+  /*
+   * Form-control fill, one step below --fv-color-surface so a field inside a
+   * panel has a well of its own and reads distinct from both surface and bg;
+   * --fv-color-text measures 16.36:1 on it and --fv-color-text-muted 7.87:1.
+   */
+  --fv-color-control: #020617;
+  --fv-color-border: #334155;
+
+  /* Text */
+  --fv-color-text: #e2e8f0;
+  --fv-color-text-muted: #94a3b8;
+  /*
+   * The lighter critical tone for text on the dark surfaces; --fv-color-critical
+   * measures 2.76:1 on --fv-color-bg, below the WCAG AA 4.5:1 minimum for
+   * normal-size text, while this tone measures 6.45:1 on bg, 5.29:1 on surface
+   * and 7.29:1 on control, and --fv-color-critical stays the status fill.
+   */
+  --fv-color-critical-text: #f87171;
+  /*
+   * The lighter warning tone for text on the dark surfaces; --fv-color-warning
+   * measures 3.56:1 on --fv-color-bg, below the WCAG AA 4.5:1 minimum for
+   * normal-size text, while this tone measures 10.69:1 on bg, 8.76:1 on surface
+   * and 12.08:1 on control, and --fv-color-warning stays the status fill.
+   */
+  --fv-color-warning-text: #fbbf24;
+  /*
+   * The lighter brand tone for link text: --fv-color-primary measures 2.83:1 on
+   * --fv-color-surface, below the WCAG AA 4.5:1 minimum for normal-size text,
+   * while this tone measures 7.02:1 on bg, 5.75:1 on surface and 7.93:1 on
+   * control; the primary token stays the brand fill for primary actions and the
+   * selected tab.
+   */
+  --fv-color-link: #60a5fa;
+
+  /* Chart series — see the header rationale; mirrored as theme.chartColors */
+  --fv-chart-cpu: #38bdf8;
+  --fv-chart-mem: #a78bfa;
+  --fv-chart-disk: #f59e0b;
+  --fv-chart-net: #34d399;
+
+  /* Spacing — 4/8/12/16/24/32/48/64 px */
+  --fv-space-1: 4px;
+  --fv-space-2: 8px;
+  --fv-space-3: 12px;
+  --fv-space-4: 16px;
+  --fv-space-5: 24px;
+  --fv-space-6: 32px;
+  --fv-space-7: 48px;
+  --fv-space-8: 64px;
+
+  /* Typography */
+  --fv-font-body: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --fv-font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', 'Courier New', monospace;
+  --fv-text-xs: 12px;
+  --fv-text-sm: 14px;
+  --fv-text-md: 16px;
+  --fv-text-lg: 20px;
+  --fv-text-xl: 24px;
+  --fv-leading-tight: 1.25;
+  /* --fv-leading-normal is the body pairing for --fv-leading-tight, so each size has a matched leading */
+  --fv-leading-normal: 1.5;
+  /*
+   * Font weights — a weight is a unitless number, so it carries no contrast
+   * ratio; mirrored as theme.fontWeights and recorded in the header table.
+   */
+  --fv-font-weight-regular: 400;
+  --fv-font-weight-semibold: 600;
+  /*
+   * Letter spacing of the uppercase table-header band; mirrored as
+   * theme.tracking.wide and recorded in the header table.
+   */
+  --fv-tracking-wide: 0.04em;
+
+  /* Radius */
+  --fv-radius-sm: 4px;
+  --fv-radius-md: 8px;
+  --fv-radius-lg: 12px;
+
+  /* Border width — the one rule width a form control's edge is drawn at */
+  --fv-border-width: 1px;
+
+  /*
+   * Focus-ring offsets — the global `*:focus-visible` rule below draws the ring
+   * 2px outside the focused box, and the inset twin keeps that same ring inside
+   * a box a horizontal scroller would clip it on (a table row, the table's
+   * scroll region); mirrored as theme.outlineOffset.
+   */
+  --fv-outline-offset: 2px;
+  --fv-outline-offset-inset: -2px;
+
+  /* Elevation — two subtle shadows tuned for the dark surface */
+  --fv-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.3);
+  --fv-shadow-2: 0 8px 24px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.35);
+
+  /* Z-index — the layering contract */
+  --fv-z-sticky: 10;
+  --fv-z-dialog: 100;
+  --fv-z-toast: 1000;
+
+  /* Motion — hover and state transitions only, never on data */
+  --fv-transition-fast: 120ms ease-out;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--fv-color-bg);
+  color: var(--fv-color-text);
+  font-family: var(--fv-font-body);
+  font-size: var(--fv-text-md);
+  line-height: var(--fv-leading-normal);
+}
+
+a {
+  color: var(--fv-color-link);
+  text-decoration: none;
+}
+
+a:hover,
+a:focus-visible {
+  text-decoration: underline;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+*:focus-visible {
+  outline: 2px solid var(--fv-color-primary);
+  outline-offset: var(--fv-outline-offset);
+}
+
+.fv-mono {
+  font-family: var(--fv-font-mono);
+  font-variant-ligatures: none;
+}
+
+/*
+ * Screen-reader-only utility. The table primitive's `<caption>` carries the
+ * table's name for assistive technology with this class, while a visible
+ * caption block above the scroll region carries the same words for sighted
+ * readers; the geometry keeps the caption one pixel in size and out of layout
+ * flow instead of hidden from the accessibility tree.
+ */
+.fv-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/*
+ * Reduced motion. Zeroing the motion token reaches every CSS consumer of
+ * `--fv-transition-fast`. The universal rule's `!important` is what reaches the
+ * inline `transition` declarations that components build from `theme.transition`:
+ * a media query cannot rewrite a normal-priority inline declaration, so the
+ * duration is overridden at a higher priority instead.
+ */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --fv-transition-fast: 0ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0ms !important;
+  }
+}
+
+/*
+ * Forced colors (Windows High Contrast and its equivalents). The design draws
+ * several boundaries with fill and elevation alone, and forced colors replaces
+ * every token colour with a system colour, so those boundaries vanish: a badge
+ * becomes white with no edge, the primary Button's `border: none` leaves it as
+ * bare text, a Card's surface and shadow merge into the page, the table's
+ * header band merges with its body, and Recharts tick labels keep their
+ * `#94a3b8` fill on white. These rules restore each boundary as a border, and
+ * no colour value is introduced: a border with no colour takes `currentColor`,
+ * which forced colors resolves to the system text colour, so `CanvasText` and
+ * other system keywords are not needed here. The `!important` declarations win
+ * over the inline styles the components build from `theme.ts`: `button` sets
+ * the `border` shorthand inline (`border: none` for primary, danger and ghost),
+ * and Recharts writes the tick `fill` on the element itself.
+ */
+@media (forced-colors: active) {
+  [data-fv-card] {
+    border: var(--fv-border-width) solid;
+  }
+
+  [data-fv-badge] {
+    border: var(--fv-border-width) solid;
+  }
+
+  button {
+    border: var(--fv-border-width) solid !important;
+  }
+
+  /* The Table primitive is the only place a raw `<th>` is rendered (plan 0.6.5). */
+  th[scope='col'] {
+    border-bottom: var(--fv-border-width) solid;
+  }
+
+  /*
+   * Recharts 3 renders each tick's <line> in a `recharts-cartesian-axis-tick`
+   * group and the tick's <text> in a sibling `recharts-cartesian-axis-tick-label`
+   * group (the <text> itself carries `recharts-cartesian-axis-tick-value`), so
+   * the labels are named by both the label group and the value class.
+   */
+  .recharts-cartesian-axis-tick-label text,
+  .recharts-cartesian-axis-tick-label tspan,
+  .recharts-cartesian-axis-tick-value,
+  .recharts-cartesian-axis-tick-value tspan {
+    fill: currentColor !important;
+  }
+}

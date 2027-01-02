@@ -1,0 +1,56 @@
+# Secrets - only .env.example is published; every file that can hold a real value stays local.
+.env*
+!.env.example
+agent.token
+*.token
+state/
+**/fleetview-state/
+*.spool
+*.ndjson.spool
+
+# Go agent - `make agent` cross-compiles the binary and its tarball into /dist.
+/dist/
+agent/fleetview-agent
+*.test
+*.out
+
+# Python backend - bytecode, virtualenvs, tool caches and coverage reports.
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+*.egg-info/
+.eggs/
+build/
+
+# Node / frontend - the installed tree and the Vite build output.
+# package-lock.json is deliberately tracked so `npm ci` reproduces the pinned tree.
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/coverage/
+*.tsbuildinfo
+.vite/
+npm-debug.log*
+yarn-error.log*
+
+# Editor and OS
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+*.log
+
+# Intentionally tracked, so no rule above may match them: .env.example, the lockfiles
+# agent/go.sum and frontend/package-lock.json, fixtures/** (including
+# fixtures/log-corpus.ndjson) and the migrations under backend/alembic/versions/.

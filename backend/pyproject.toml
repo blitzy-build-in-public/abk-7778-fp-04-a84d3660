@@ -1,0 +1,167 @@
+# Fleetview control plane - tool configuration only.
+#
+# There is deliberately no dependency list here: backend/requirements.txt is the single
+# runtime manifest and backend/requirements-dev.txt the tool manifest, so the image's
+# `pip install -r requirements.txt` has one source of truth. Nothing in this file is
+# imported by application code; every runtime setting lives in app/settings.py.
+
+# ------------------------------------------------------------------------------ ruff
+
+[tool.ruff]
+# The image runs Python 3.12, and ruff must judge code against that target.
+target-version = "py312"
+# Neither the request nor the plan fixes a line length; 100 is this file's decision and
+# `ruff format` is authoritative for wrapping to it.
+line-length = 100
+# First-party roots, so `app.*` and `tests.*` resolve as first-party imports.
+src = ["app", "tests"]
+# Alembic revisions are reviewed Python source in the plan's file map rather than
+# generated artefacts, so `ruff check` and `ruff format --check` cover them with the
+# rest of backend/ instead of excluding them.
+
+[tool.ruff.lint]
+select = [
+  "E",     # pycodestyle errors
+  "F",     # pyflakes
+  "W",     # pycodestyle warnings
+  "I",     # import sorting
+  "UP",    # pyupgrade
+  "B",     # flake8-bugbear
+  "ASYNC", # blocking calls in async code: the event loop must never be blocked
+  "S",     # flake8-bandit: shell use, hardcoded secrets, weak crypto
+  "SIM",   # flake8-simplify
+  "RUF",   # ruff-specific
+]
+# No ignore entries: no selected rule conflicts with the plan, and the one rule that
+# would (B008 against FastAPI's dependency defaults) is answered by naming the FastAPI
+# callables below rather than by silencing the rule.
+
+[tool.ruff.lint.per-file-ignores]
+# Tests assert (S101) and pass literal credentials to fixtures (S105/S106); those values
+# are local fixture strings, never credentials supplied through an environment.
+"tests/**" = ["S101", "S105", "S106"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI dependency injection is written as a call in a parameter default. FastAPI
+# evaluates these per request rather than once at definition time, so B008's premise
+# does not hold for them.
+extend-immutable-calls = [
+  "fastapi.Depends",
+  "fastapi.Query",
+  "fastapi.Path",
+  "fastapi.Header",
+  "fastapi.Cookie",
+  "fastapi.Body",
+  "fastapi.Form",
+  "fastapi.File",
+  "fastapi.Security",
+]
+
+[tool.ruff.format]
+quote-style = "double"
+line-ending = "lf"
+docstring-code-format = true
+
+# ------------------------------------------------------------------------------ mypy
+
+[tool.mypy]
+python_version = "3.12"
+# Only `app/` is gated: alembic revisions and the test suite are not.
+files = ["app"]
+strict = true
+# The companions of `strict`, named explicitly so the intent survives a later
+# relaxation of the preset.
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+no_implicit_optional = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unreachable = true
+check_untyped_defs = true
+no_implicit_reexport = true
+# Every request and response model is a pydantic v2 model. Without the plugin, EmailStr,
+# Field constraints and model construction go unchecked.
+plugins = ["pydantic.mypy"]
+
+[tool.pydantic-mypy]
+# The plugin reads its own table: mypy 2.5.0 rejects [tool.mypy.pydantic] as an
+# unrecognized option and refuses to run.
+init_typed = true
+init_forbid_extra = true
+
+[[tool.mypy.overrides]]
+# Pinned runtime packages imported without type information. requirements-dev.txt
+# deliberately installs no `types-*` package, so these third-party edges stay untyped:
+# asyncpg 0.32.0 and the legacy `multipart` module of python-multipart 0.0.37 ship no
+# py.typed marker. The other three are the client wrappers the backend imports directly.
+module = ["influxdb_client.*", "aiosmtplib.*", "argon2.*", "asyncpg.*", "multipart.*"]
+ignore_missing_imports = true
+
+# ---------------------------------------------------------------------------- pytest
+
+[tool.pytest.ini_options]
+# Every async test and async fixture runs on an event loop without a marker.
+asyncio_mode = "auto"
+# pytest-asyncio 1.5.0 warns while the fixture loop scope is unset, and the
+# `filterwarnings = error` below turns that warning into a failure.
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
+testpaths = ["tests"]
+# `import app` and `import tests...` resolve when pytest runs from backend/.
+pythonpath = ["."]
+# --strict-markers is what makes the registered markers below mandatory.
+addopts = "-ra --strict-markers"
+markers = [
+  "e2e: end-to-end case driven against the composed stack",
+  "integration: requires a real PostgreSQL instance",
+]
+# A warning that would become a failure later is a failure now. The single ignore is
+# for deprecations the pinned influxdb-client raises on its own behalf.
+filterwarnings = [
+  "error",
+  "ignore::DeprecationWarning:influxdb_client.*",
+]
+# Coverage is never enabled here: the gates differ per package, so the CI run turns it on
+# once and applies the gates per package over that data file (see the comment above
+# [tool.coverage.run]).
+
+# -------------------------------------------------------------------------- coverage
+
+# A single fail_under cannot express the per-package gates of the plan, so CI's backend
+# job runs the suite once and then gates the same .coverage file per package: `pytest
+# tests/unit tests/integration -m "not e2e" --cov=app --cov-branch --cov-fail-under=70`
+# sets the overall floor configured below (and the branch measurement), and two
+# `coverage report` steps apply the stricter gates over the data file that run wrote:
+# `--include='app/services/*,app/security/*,app/influx/*' --fail-under=85` for the 85%
+# package gate, then one `--include=<module> --fail-under=100` per module for the alert
+# state machine and its breach window (app/services/alerting.py), token verification
+# (app/security/tokens.py) and allowlist validation (app/security/allowlist.py).
+[tool.coverage.run]
+source = ["app"]
+branch = true
+omit = ["*/__init__.py"]
+# SQLAlchemy's async layer runs every AsyncSession call through `greenlet_spawn`, and a
+# greenlet switch discards the trace state the C tracer holds for the calling thread:
+# with default thread concurrency every statement after an awaited session call is
+# reported missing although the tests execute it (app/api/routes_agent.py's post-commit
+# and post-rollback lines, and the same shape in every async handler and service that
+# continues after one). Naming `greenlet` keys the tracer on greenlet.getcurrent, which
+# records those lines. `thread` stays beside it because it is the setting that installs
+# coverage's threading hook: with `greenlet` alone, the work the app hands to
+# `asyncio.to_thread` (argon2id hashing, the InfluxDB client's synchronous setup) stops
+# being measured.
+concurrency = ["greenlet", "thread"]
+
+[tool.coverage.report]
+fail_under = 70
+show_missing = true
+skip_covered = false
+exclude_also = [
+  "if TYPE_CHECKING:",
+  "if typing.TYPE_CHECKING:",
+  "raise NotImplementedError",
+  "@overload",
+]

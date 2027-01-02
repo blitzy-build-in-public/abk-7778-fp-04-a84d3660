@@ -1,0 +1,67 @@
+# Docker build context. The backend image is a multi-stage build that compiles
+# the SPA from frontend/ in a node stage and serves it from Python, so its
+# context is the repository root. Exclude what a stage rebuilds itself, caches,
+# local secrets and previous build output; keep every source it compiles, along
+# with deploy/, fixtures/, docs/ and the pinned manifests and lockfiles.
+
+# Version control
+.git
+
+# Secrets - only the template may enter the context; no real value reaches an image layer
+.env
+.env.*
+!.env.example
+
+# Agent token and spool state are host-local runtime files
+**/*.token
+**/*.spool
+state/
+**/fleetview-state/
+
+# Python
+**/__pycache__
+**/*.py[cod]
+**/*$py.class
+**/.venv
+**/venv
+**/.pytest_cache
+**/.ruff_cache
+**/.mypy_cache
+**/.coverage
+**/.coverage.*
+**/coverage.xml
+**/htmlcov
+**/coverage
+**/*.egg-info
+**/.eggs
+
+# Node
+**/node_modules
+**/dist
+**/.vite
+**/*.tsbuildinfo
+**/npm-debug.log*
+
+# Go - compiled binaries and test output; *_test.go sources stay in the context
+**/*.test
+**/*.out
+agent/fleetview-agent
+
+# Tests - no build stage runs or serves the Python test suites: the backend image
+# installs requirements.txt only and the e2e suite runs from the host or the CI
+# runner against the composed stack. fixtures/ and the Go *_test.go sources stay
+# in the context on purpose: deploy/simhost reads fixtures/ and the agent stage
+# compiles its tests.
+tests/
+backend/tests/
+
+# Local run output
+**/*.log
+
+# Editor and OS
+**/.DS_Store
+**/Thumbs.db
+**/.idea
+**/.vscode
+**/*.swp
+**/*~

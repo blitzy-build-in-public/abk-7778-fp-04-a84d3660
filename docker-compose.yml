@@ -1,0 +1,37 @@
+# Fleetview root compose wrapper (plan 0.8.1, 0.11.1).
+#
+# The stack is defined once, in deploy/compose/docker-compose.yml: that file is
+# the single source of truth, and it is the one `make up` invokes as
+# `docker compose -f deploy/compose/docker-compose.yml --env-file .env up -d
+# --build`. This file is the convenience wrapper so that `docker compose up`
+# from the repository root starts that same stack:
+#
+#   cp .env.example .env
+#   docker compose up -d --build
+#
+# `include` pulls the compose file in as it stands, and every relative path it
+# holds — the backend and simhost build contexts (`../..`, the repository root)
+# and the slackstub bind mount (`../slackstub/main.py`) — is resolved against
+# deploy/compose/, the directory the included file lives in, not against this
+# wrapper.
+#
+# `name` pins the project the stack runs under. Compose takes the project name
+# from the root file (an included file's own `name` is not used), and `make up`
+# runs the same stack as project `fleetview`, so declaring it here keeps both
+# ways of starting the stack on one project: `docker compose down` from the
+# repository root then stops what `make up` started and nothing else. `-p` and
+# COMPOSE_PROJECT_NAME override it, which is how a second stack on one host
+# keeps itself apart from the first.
+#
+# The environment file is `.env` in the project directory, which is the
+# repository root when compose is run from here: the file `.env.example`
+# documents and `make up` passes as `--env-file .env`.
+name: fleetview
+
+# `include` is the Compose mechanism this wrapper is built on, and it needs
+# Docker Compose v2.20 or later: an older Compose does not know the key, so run
+# the included file the way `make up` does instead, which needs no wrapper:
+#
+#   docker compose -f deploy/compose/docker-compose.yml --env-file .env up -d --build
+include:
+  - path: deploy/compose/docker-compose.yml

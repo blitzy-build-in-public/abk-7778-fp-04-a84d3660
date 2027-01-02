@@ -1,0 +1,419 @@
+# Fleetview scenario: steady
+#
+# Purpose: a steady host - every metric stays below every threshold at every step, so no alert
+# rule can fire. It is the calm baseline the charts, service discovery and topology assertions
+# read.
+# Acceptance: plan 0.10.2 row 1 (three hosts up, report cadence 30s +/-2s, four metric families
+# visible in GET /hosts/{id}/metrics). It is also the healthy baseline that rows 5 (services)
+# and 8 (topology) read.
+# Expected alert transition: none, at any step, for any rule. The four seeded rules are
+# cpu.usage_total > 90, disk.used_percent > 85, mem.used_percent > 95 and process.present
+# absent. This scenario peaks at usage_total 29.5, disk 60.0 on / and 45.0 on /var,
+# mem.used_percent 51.3, and redis-server is present in every step.
+# Cardinality: 1 cpu + 1 mem + 4 disk + 3 net = 9 series per host.
+# Determinism and the clock: every value below is a literal, and the only inputs are the fixed
+# seed and the step index. start_at is the timeline origin only - the driver computes
+# step = floor((at - start_at) / interval_seconds), clamped to the last step for repeat: hold.
+# A sample's timestamp is always the injected at supplied to Source.Sample(at) and is never
+# derived from start_at, so a stack started months after 2026-05-04 still writes metric points
+# inside last-hour chart windows.
+# Repeat: hold - once step 5 is reached the driver repeats step 5 indefinitely. Step 5 is a
+# quiet step below every threshold (usage_total 22.7, mem.used_percent 47.8, disk 60.0 on /,
+# 45.0 on /var, redis-server present), so holding it keeps the alert transition "none" for as
+# long as the stack runs.
+#
+# Each step carries its complete metrics block and inherits nothing from the previous step. The
+# disk block is identical in all six steps; only cpu, mem and net move. usage_total is never a
+# field here - it is derived at evaluation as 100 - usage_idle.
+schema_version: 1
+name: steady
+description: Steady baseline in which every metric stays below every alert threshold so no rule ever fires.
+seed: 1001
+interval_seconds: 30
+start_at: "2026-05-04T10:00:00Z"
+repeat: hold
+steps:
+  # step 0 - baseline
+  - metrics:
+      cpu:
+        usage_user: 18.4
+        usage_system: 4.9
+        usage_idle: 76.1
+        usage_iowait: 0.6
+        usage_steal: 0.0
+      mem:
+        used_percent: 48.0
+        used_bytes: 4123168604
+        available_bytes: 4466765988
+        total_bytes: 8589934592
+        cached_bytes: 1717986918
+        swap_used_percent: 1.5
+      disk:
+        - device: /dev/vda1
+          path: /
+          fstype: ext4
+          used_percent: 60.0
+          used_bytes: 25769803776
+          free_bytes: 17179869184
+          total_bytes: 42949672960
+          inodes_free: 1183422
+        - device: /dev/vda3
+          path: /var
+          fstype: ext4
+          used_percent: 45.0
+          used_bytes: 9663676416
+          free_bytes: 11811160064
+          total_bytes: 21474836480
+          inodes_free: 640118
+        - device: /dev/vda2
+          path: /boot
+          fstype: ext4
+          used_percent: 25.0
+          used_bytes: 268435456
+          free_bytes: 805306368
+          total_bytes: 1073741824
+          inodes_free: 130544
+        - device: tmpfs
+          path: /run
+          fstype: tmpfs
+          used_percent: 7.0
+          used_bytes: 37580964
+          free_bytes: 499289948
+          total_bytes: 536870912
+          inodes_free: 261000
+      net:
+        - interface: eth0
+          recv_bps: 1827341.5
+          sent_bps: 923004.2
+          recv_errors: 0
+          sent_errors: 0
+        - interface: lo
+          recv_bps: 48211.3
+          sent_bps: 48211.3
+          recv_errors: 0
+          sent_errors: 0
+        - interface: docker0
+          recv_bps: 132904.7
+          sent_bps: 210844.3
+          recv_errors: 0
+          sent_errors: 0
+  # step 1 - busier step, CPU and traffic rise
+  - metrics:
+      cpu:
+        usage_user: 20.1
+        usage_system: 5.3
+        usage_idle: 73.9
+        usage_iowait: 0.7
+        usage_steal: 0.0
+      mem:
+        used_percent: 49.6
+        used_bytes: 4260607558
+        available_bytes: 4329327034
+        total_bytes: 8589934592
+        cached_bytes: 1717986918
+        swap_used_percent: 1.6
+      disk:
+        - device: /dev/vda1
+          path: /
+          fstype: ext4
+          used_percent: 60.0
+          used_bytes: 25769803776
+          free_bytes: 17179869184
+          total_bytes: 42949672960
+          inodes_free: 1183422
+        - device: /dev/vda3
+          path: /var
+          fstype: ext4
+          used_percent: 45.0
+          used_bytes: 9663676416
+          free_bytes: 11811160064
+          total_bytes: 21474836480
+          inodes_free: 640118
+        - device: /dev/vda2
+          path: /boot
+          fstype: ext4
+          used_percent: 25.0
+          used_bytes: 268435456
+          free_bytes: 805306368
+          total_bytes: 1073741824
+          inodes_free: 130544
+        - device: tmpfs
+          path: /run
+          fstype: tmpfs
+          used_percent: 7.0
+          used_bytes: 37580964
+          free_bytes: 499289948
+          total_bytes: 536870912
+          inodes_free: 261000
+      net:
+        - interface: eth0
+          recv_bps: 1904772.0
+          sent_bps: 961338.9
+          recv_errors: 0
+          sent_errors: 0
+        - interface: lo
+          recv_bps: 51004.8
+          sent_bps: 51004.8
+          recv_errors: 0
+          sent_errors: 0
+        - interface: docker0
+          recv_bps: 128410.2
+          sent_bps: 203771.5
+          recv_errors: 0
+          sent_errors: 0
+  # step 2 - quiet step, every family eases below step 0
+  - metrics:
+      cpu:
+        usage_user: 16.8
+        usage_system: 4.4
+        usage_idle: 78.2
+        usage_iowait: 0.5
+        usage_steal: 0.1
+      mem:
+        used_percent: 47.2
+        used_bytes: 4054449127
+        available_bytes: 4535485465
+        total_bytes: 8589934592
+        cached_bytes: 1717986918
+        swap_used_percent: 1.4
+      disk:
+        - device: /dev/vda1
+          path: /
+          fstype: ext4
+          used_percent: 60.0
+          used_bytes: 25769803776
+          free_bytes: 17179869184
+          total_bytes: 42949672960
+          inodes_free: 1183422
+        - device: /dev/vda3
+          path: /var
+          fstype: ext4
+          used_percent: 45.0
+          used_bytes: 9663676416
+          free_bytes: 11811160064
+          total_bytes: 21474836480
+          inodes_free: 640118
+        - device: /dev/vda2
+          path: /boot
+          fstype: ext4
+          used_percent: 25.0
+          used_bytes: 268435456
+          free_bytes: 805306368
+          total_bytes: 1073741824
+          inodes_free: 130544
+        - device: tmpfs
+          path: /run
+          fstype: tmpfs
+          used_percent: 7.0
+          used_bytes: 37580964
+          free_bytes: 499289948
+          total_bytes: 536870912
+          inodes_free: 261000
+      net:
+        - interface: eth0
+          recv_bps: 1762905.4
+          sent_bps: 889412.6
+          recv_errors: 0
+          sent_errors: 0
+        - interface: lo
+          recv_bps: 46772.1
+          sent_bps: 46772.1
+          recv_errors: 0
+          sent_errors: 0
+        - interface: docker0
+          recv_bps: 140338.9
+          sent_bps: 219905.1
+          recv_errors: 0
+          sent_errors: 0
+  # step 3 - busiest step of the cycle, still far below every threshold
+  - metrics:
+      cpu:
+        usage_user: 22.6
+        usage_system: 6.1
+        usage_idle: 70.5
+        usage_iowait: 0.8
+        usage_steal: 0.0
+      mem:
+        used_percent: 51.3
+        used_bytes: 4406636446
+        available_bytes: 4183298146
+        total_bytes: 8589934592
+        cached_bytes: 1717986918
+        swap_used_percent: 1.7
+      disk:
+        - device: /dev/vda1
+          path: /
+          fstype: ext4
+          used_percent: 60.0
+          used_bytes: 25769803776
+          free_bytes: 17179869184
+          total_bytes: 42949672960
+          inodes_free: 1183422
+        - device: /dev/vda3
+          path: /var
+          fstype: ext4
+          used_percent: 45.0
+          used_bytes: 9663676416
+          free_bytes: 11811160064
+          total_bytes: 21474836480
+          inodes_free: 640118
+        - device: /dev/vda2
+          path: /boot
+          fstype: ext4
+          used_percent: 25.0
+          used_bytes: 268435456
+          free_bytes: 805306368
+          total_bytes: 1073741824
+          inodes_free: 130544
+        - device: tmpfs
+          path: /run
+          fstype: tmpfs
+          used_percent: 7.0
+          used_bytes: 37580964
+          free_bytes: 499289948
+          total_bytes: 536870912
+          inodes_free: 261000
+      net:
+        - interface: eth0
+          recv_bps: 2015338.8
+          sent_bps: 1042776.3
+          recv_errors: 0
+          sent_errors: 0
+        - interface: lo
+          recv_bps: 54889.5
+          sent_bps: 54889.5
+          recv_errors: 0
+          sent_errors: 0
+        - interface: docker0
+          recv_bps: 119552.4
+          sent_bps: 196338.0
+          recv_errors: 0
+          sent_errors: 0
+  # step 4 - load settles back toward baseline
+  - metrics:
+      cpu:
+        usage_user: 19.3
+        usage_system: 5.0
+        usage_idle: 75.1
+        usage_iowait: 0.6
+        usage_steal: 0.0
+      mem:
+        used_percent: 48.9
+        used_bytes: 4200478015
+        available_bytes: 4389456577
+        total_bytes: 8589934592
+        cached_bytes: 1717986918
+        swap_used_percent: 1.5
+      disk:
+        - device: /dev/vda1
+          path: /
+          fstype: ext4
+          used_percent: 60.0
+          used_bytes: 25769803776
+          free_bytes: 17179869184
+          total_bytes: 42949672960
+          inodes_free: 1183422
+        - device: /dev/vda3
+          path: /var
+          fstype: ext4
+          used_percent: 45.0
+          used_bytes: 9663676416
+          free_bytes: 11811160064
+          total_bytes: 21474836480
+          inodes_free: 640118
+        - device: /dev/vda2
+          path: /boot
+          fstype: ext4
+          used_percent: 25.0
+          used_bytes: 268435456
+          free_bytes: 805306368
+          total_bytes: 1073741824
+          inodes_free: 130544
+        - device: tmpfs
+          path: /run
+          fstype: tmpfs
+          used_percent: 7.0
+          used_bytes: 37580964
+          free_bytes: 499289948
+          total_bytes: 536870912
+          inodes_free: 261000
+      net:
+        - interface: eth0
+          recv_bps: 1848116.2
+          sent_bps: 934008.7
+          recv_errors: 0
+          sent_errors: 0
+        - interface: lo
+          recv_bps: 49336.0
+          sent_bps: 49336.0
+          recv_errors: 0
+          sent_errors: 0
+        - interface: docker0
+          recv_bps: 135701.6
+          sent_bps: 212447.2
+          recv_errors: 0
+          sent_errors: 0
+  # step 5 - quiet step, held forever by repeat: hold
+  - metrics:
+      cpu:
+        usage_user: 17.5
+        usage_system: 4.7
+        usage_idle: 77.3
+        usage_iowait: 0.5
+        usage_steal: 0.0
+      mem:
+        used_percent: 47.8
+        used_bytes: 4105988735
+        available_bytes: 4483945857
+        total_bytes: 8589934592
+        cached_bytes: 1717986918
+        swap_used_percent: 1.5
+      disk:
+        - device: /dev/vda1
+          path: /
+          fstype: ext4
+          used_percent: 60.0
+          used_bytes: 25769803776
+          free_bytes: 17179869184
+          total_bytes: 42949672960
+          inodes_free: 1183422
+        - device: /dev/vda3
+          path: /var
+          fstype: ext4
+          used_percent: 45.0
+          used_bytes: 9663676416
+          free_bytes: 11811160064
+          total_bytes: 21474836480
+          inodes_free: 640118
+        - device: /dev/vda2
+          path: /boot
+          fstype: ext4
+          used_percent: 25.0
+          used_bytes: 268435456
+          free_bytes: 805306368
+          total_bytes: 1073741824
+          inodes_free: 130544
+        - device: tmpfs
+          path: /run
+          fstype: tmpfs
+          used_percent: 7.0
+          used_bytes: 37580964
+          free_bytes: 499289948
+          total_bytes: 536870912
+          inodes_free: 261000
+      net:
+        - interface: eth0
+          recv_bps: 1795660.1
+          sent_bps: 906229.4
+          recv_errors: 0
+          sent_errors: 0
+        - interface: lo
+          recv_bps: 47880.2
+          sent_bps: 47880.2
+          recv_errors: 0
+          sent_errors: 0
+        - interface: docker0
+          recv_bps: 130442.8
+          sent_bps: 205116.9
+          recv_errors: 0
+          sent_errors: 0

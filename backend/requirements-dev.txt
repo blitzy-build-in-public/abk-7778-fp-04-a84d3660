@@ -1,0 +1,9 @@
+# Development-only pins (tests, lint, typing): never installed in the runtime image.
+pytest==9.2.0
+pytest-asyncio==1.5.0
+pytest-cov==7.1.0
+ruff==0.17.8
+mypy==2.5.0
+httpx==0.29.0
+httpx2==2.18.4  # starlette==1.11.2's testclient imports httpx2 and raises StarletteDeprecationWarning without it, which pyproject.toml's filterwarnings = ["error"] turns into a test failure
+urllib3==2.8.1  # imported directly by tests/unit/test_influx_client.py to stub an InfluxDB error response; influxdb-client==1.50.0 only requires >=1.26.0

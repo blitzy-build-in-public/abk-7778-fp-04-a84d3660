@@ -1,0 +1,42 @@
+# Docker build context for agent/Dockerfile. That image's build context is
+# agent/, not the repository root (its header says so), so Docker reads this
+# file and never the repository-root .dockerignore. Every pattern below is
+# relative to agent/, so the compiled binary is `fleetview-agent` here, not
+# `agent/fleetview-agent`. Exclude what the module never compiles, caches,
+# local secrets and runtime state, and test and log output; keep go.mod,
+# go.sum, cmd/ and internal/ whole, including the *_test.go sources the root
+# file keeps on purpose too.
+
+# Version control
+.git
+
+# Secrets - no real value reaches an image layer
+.env
+.env.*
+
+# Agent token and spool state are host-local runtime files
+**/*.token
+**/*.spool
+state/
+**/fleetview-state/
+
+# Go - compiled binaries, test and coverage output; *_test.go sources stay in
+# the context on purpose, as they do in the root file
+fleetview-agent
+**/*.test
+**/*.out
+**/coverage*
+*.prof
+dist/
+*.tar.gz
+
+# Local run output
+**/*.log
+
+# Editor and OS
+**/.DS_Store
+**/Thumbs.db
+**/.idea
+**/.vscode
+**/*.swp
+**/*~

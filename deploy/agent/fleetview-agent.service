@@ -1,0 +1,122 @@
+# systemd unit for the Fleetview host agent. deploy/agent/install.sh installs
+# this file verbatim as /etc/systemd/system/fleetview-agent.service, enables it
+# and starts it; CI checks it with the command named at the end of this header.
+#
+# The agent is a pure outbound client: it dials the control plane, reads the
+# Docker daemon socket and follows the log paths its configuration names, and it
+# listens on no port. Whatever it can do on the host is what the host
+# administrator granted the `fleetview` user - membership of the `docker` group,
+# read access to the configured log paths, permission to restart the units a
+# deployment target names, and a login shell for the browser terminal - so this
+# unit grants no privilege of its own.
+#
+# Validate with: systemd-analyze verify deploy/agent/fleetview-agent.service
+
+[Unit]
+Description=Fleetview host agent (fleetview-agent) — host metrics, logs and allowlisted host actions
+
+# The agent reaches everything it uses outbound, so it waits for the network to
+# be usable. docker.service is deliberately not named under After= or Wants=:
+# the agent tolerates a daemon that is absent or unreachable and reports
+# "runtime unavailable" for that host while the rest of its monitoring
+# continues, and Docker may be absent, stopped or rootless on a host whose other
+# features still work.
+After=network-online.target
+Wants=network-online.target
+
+# An invalid agent.yaml or a token the control plane revoked makes the agent
+# exit non-zero on purpose, so this start limit is what turns such a crash loop
+# into a visible failed unit instead of an endless restart storm.
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+
+# The unprivileged account install.sh creates, added to the docker group when
+# that group exists. The agent is the only component with host authority and
+# that authority is meant to be the narrow, granted one, so the unit never runs
+# as root.
+User=fleetview
+Group=fleetview
+
+# state_dir: the spool, the tailer positions and the effective configuration
+# live here. systemd creates and owns the directory for the service user;
+# install.sh also creates the same directory on the --no-systemd path, so both
+# install paths converge on one location.
+WorkingDirectory=/var/lib/fleetview
+StateDirectory=fleetview
+
+# The one environment value the unit sets. GOMEMLIMIT keeps the Go runtime
+# working ahead of the 50 MB resident-set target rather than being capped hard.
+# No secret is placed in this unit's environment or in an environment file: the
+# agent token is read from token_file (/etc/fleetview/agent.token, mode 0600).
+Environment=GOMEMLIMIT=48MiB
+
+# The binary path install.sh writes and agent/Dockerfile installs, and the
+# configuration path is the agent's own -config default; agent.yaml is the only
+# configuration source, with no flag here overriding a key in it. The flag is
+# spelled with two dashes because the agent module's unit-contract test pins
+# that spelling, and the standard library flag parser accepts either.
+ExecStart=/usr/local/bin/fleetview-agent --config /etc/fleetview/agent.yaml
+
+# The agent never exits on a transient failure - an unreachable control plane, a
+# refused dial, a spool that filled - it spools and retries. A restart is the
+# right answer to the exits it does have: an invalid configuration, a missing
+# token, or a crash.
+Restart=always
+RestartSec=5s
+
+# On SIGTERM the agent drains every loop and exits within 10s; 20s leaves that
+# drain headroom before systemd escalates to SIGKILL. KillMode=control-group
+# keeps a shell opened in the browser, a running git or a log reader from
+# outliving the stop.
+TimeoutStopSec=20s
+KillMode=control-group
+
+# The agent logs structured JSON to stderr. journald is the operator's window
+# (journalctl -u fleetview-agent -f) and docs/agent.md points there.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=fleetview-agent
+
+# One descriptor per active control-channel stream, one per followed log file
+# and one per PTY, against a default soft limit of 1024.
+LimitNOFILE=65536
+
+# Hardening that takes nothing away from an allowlisted operation. /usr, /boot
+# and /etc go read-only, so a shell opened in the browser cannot rewrite the
+# binary, agent.yaml or the token file, while the state directory, a deployment
+# checkout under a configured path such as /srv/app, the configured log paths
+# and the Docker socket stay usable.
+ProtectSystem=full
+# The agent's configuration, state, log and deployment paths are host paths
+# under /etc, /var and an operator-chosen root such as /srv, not a home
+# directory of another account.
+ProtectHome=yes
+# The agent's own temporary files stay private to the unit, so a shell in the
+# terminal cannot steer the paths it writes through.
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+
+# Hardening deliberately left out, because the work in this unit needs it:
+# - ProtectSystem in its strict setting: a deployment target resets a git
+#   checkout at an operator-chosen repo_path (/srv/app, /opt/web, ...) and the
+#   spool lives under /var/lib/fleetview, so the whole filesystem cannot be made
+#   read-only without enumerating those paths at install time. The full setting
+#   keeps /usr, /boot and /etc read-only, which is where the binary and its
+#   configuration live, and leaves deploy and rollback working.
+# - NoNewPrivileges: the interactive shell the host has granted an operator runs
+#   under the agent's own privilege, and a no-new-privileges setting would stop
+#   a setuid tool such as sudo from working inside it. Whether an operator may
+#   escalate is a decision for the host administrator, in the shell the host
+#   granted, not one this unit makes on their behalf.
+# - PrivateDevices: a terminal session allocates its PTY from /dev/ptmx and
+#   /dev/pts, so the unit stays on the host's /dev.
+# - A capability bounding set or a system call filter: both narrow what a shell
+#   started in the terminal may do, and the service itself runs unprivileged
+#   with no capability granted.
+
+[Install]
+WantedBy=multi-user.target

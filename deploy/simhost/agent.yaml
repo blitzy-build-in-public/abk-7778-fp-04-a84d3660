@@ -1,0 +1,183 @@
+# Fleetview simulated host — the agent configuration template (plan 0.10.1).
+#
+# One image serves all three simulated hosts and the real agent binary reads one
+# configuration file, so this file is a template: the values that differ per
+# host are written as upper-case tokens wrapped in double underscores, and
+# deploy/simhost/entrypoint.sh substitutes them into /etc/fleetview/agent.yaml
+# on a container's first start. The five tokens are named without their
+# underscores in this comment on purpose: a literal token here would be
+# substituted too, and the entrypoint kills the container over any token its sed
+# list does not name. The five are:
+#
+#   HOST_ID                 the host's ULID, from /seed/<host-name>.host_id
+#   HOST_NAME               FLEETVIEW_HOST_NAME, the host name the seed job
+#                           created the host under
+#   LOG_SOURCE_APP_ID       log_sources.id of /var/log/fleetview/app.log, from
+#                           /seed/<host-name>.ids
+#   LOG_SOURCE_ACCESS_ID    log_sources.id of /var/log/fleetview/access.log,
+#                           from /seed/<host-name>.ids
+#   DEPLOYMENT_TARGET_ID    deployment_targets.id of the /srv/app target, from
+#                           /seed/<host-name>.ids
+#
+# The three row ids belong to this host alone: the backend resolves a log batch's
+# source_id and a deployment's target id against the rows the seed job created
+# for that host, so another host's id would be refused. They are PostgreSQL
+# identity values, so the seed job writes each host's own ids into
+# /seed/<host-name>.ids beside its host id and token, and the entrypoint renders
+# those rather than a numbering restated in the image.
+#
+# The file is installed at build time by deploy/agent/install.sh (--no-unit
+# --no-start), so the image is built through the same installer a real host
+# runs. The entrypoint renders /etc/fleetview/agent.yaml from this template on a
+# container's first start; a rendered file is kept as it is on later starts, so
+# an edit made to it — switching a host's scenario, for instance — survives a
+# restart of the container.
+#
+# The key set is closed. agent/internal/config/config.go decodes this file with
+# KnownFields(true), so a key the agent does not declare — a typo, or a setting
+# a later version dropped — stops the agent at startup rather than being
+# ignored, every path must be absolute, and a key that is written must state a
+# usable value. deploy/agent/agent.yaml.example is the authority for the whole
+# key set and for each default: nothing may be added here that the example does
+# not declare. docs/agent.md is the operator's guide to the same keys.
+#
+# Three compromises make these containers stand in for managed servers, and each
+# is also written where it applies below: containers come from the host's outer
+# Docker daemon through the mounted socket, narrowed by a per-host label filter;
+# there is no systemd, so the unit list is empty, service discovery works from
+# process and port signatures and the deployment target takes the compose path;
+# and the agent runs as the unprivileged fleetview user — the same user a real
+# host's unit gives it, with a supplementary group for the socket's GID rather
+# than the host administrator's docker group.
+#
+# The scenario the synthetic block names is this file's, and no environment
+# variable drives it: moving a simulated host to cpu-spike, disk-fill,
+# mem-pressure or process-crash means editing the rendered
+# /etc/fleetview/agent.yaml in the container and restarting it. What the stack
+# does and does not exercise is docs/acceptance.md.
+
+# The control plane, by its compose service name: the API listens on 8000
+# inside the stack's network.
+backend_url: http://backend:8000
+
+# This host's ULID, issued by the seed job and rendered in from the seed volume.
+host_id: __HOST_ID__
+
+# The one-time agent token, rendered in from /seed/<host-name>.token at mode
+# 0600 for the fleetview user.
+token_file: /etc/fleetview/agent.token
+
+# The 30-second reporting cadence the request asks for (plan 0.4.2), with the
+# agent's own ±1s jitter.
+report_interval: 30s
+
+# Spool, tailer positions and the effective configuration a config.sync push
+# persists (/var/lib/fleetview/config.effective.json, plan 0.4.2), created for the
+# fleetview user by install.sh.
+state_dir: /var/lib/fleetview
+
+# The spool is NDJSON, one report per line, and this ceiling bounds it at 64 MB.
+# At the cap the oldest report is dropped first, so an outage of the control plane
+# cannot fill the monitored host's disk; the dropped count rides the next accepted
+# report in `spool_dropped`.
+spool_max_bytes: 67108864
+
+# The two files deploy/simhost/loggen.sh writes and
+# deploy/simhost/logrotate.conf rotates. The ids are the control plane's
+# log_sources.id values for this host, in decimal, which is how the backend
+# attributes shipped lines to a source: the tailer refuses an id that is not a
+# positive decimal integer, before the file is ever opened. The seed job creates
+# these two rows as app and then access for each host — app and access are also
+# the source tokens fixtures/log-corpus.ndjson carries — and writes each host's
+# own ids into /seed/<host-name>.ids, which the entrypoint renders here. The ids
+# are the database's identity values, not a fixed numbering: a row created before
+# the seed shifts them, which is why the host reads them from the seed volume.
+# allowed_roots states the host's grant: the directory the agent may read log
+# files from, and nothing wider.
+log_sources:
+  - id: "__LOG_SOURCE_APP_ID__"
+    path: /var/log/fleetview/app.log
+    allowed_roots:
+      - /var/log/fleetview
+  - id: "__LOG_SOURCE_ACCESS_ID__"
+    path: /var/log/fleetview/access.log
+    allowed_roots:
+      - /var/log/fleetview
+
+# The git fixture deploy/simhost/seed-repo.sh builds into the image: /srv/app is
+# a real checkout on main, one commit behind its bare remote at
+# /srv/git/demo.git. A simulated host has no systemd, so the restart action is
+# the compose one (plan 0.10.1): the agent runs
+# `docker compose -f /srv/app/docker-compose.yml up -d --no-deps demo` against
+# the outer daemon, inside the compose project the entrypoint names through
+# COMPOSE_PROJECT_NAME.
+deployment_targets:
+  - id: "__DEPLOYMENT_TARGET_ID__"
+    repo_path: /srv/app
+    remote: origin
+    branch: main
+    service_kind: compose
+    service_name: demo
+    compose_file: /srv/app/docker-compose.yml
+
+# The host's two services. Service discovery finds them itself from their
+# process and listening-port signatures; these checks add the health probe each
+# one answers. Both carry the port they dial, which is how the agent attaches a
+# configured check to the service it discovered: nginx's HTTP surface on 8080
+# (GET /health answers 200 without writing to its access log) and redis-server
+# on the loopback address at 6379. They are this file's until the control plane
+# pushes a config.sync frame, which replaces the whole list with the host's rows
+# from PostgreSQL; the seed job creates one http check on 8080 and no redis row,
+# so the redis probe exists only here.
+service_checks:
+  - id: nginx-http
+    name: http
+    kind: http
+    target: 127.0.0.1
+    port: 8080
+    path: /health
+    interval_seconds: 30
+  - id: redis-tcp
+    name: tcp
+    kind: tcp
+    target: 127.0.0.1
+    port: 6379
+    interval_seconds: 30
+
+# Interactive terminal sessions: a real login shell as the fleetview user, two
+# concurrent sessions per host (a third is refused, plan 0.10.2 row 2), and an
+# idle timeout that closes a session nobody is using.
+pty:
+  shell: /bin/bash
+  idle_timeout: 15m
+  max_sessions: 2
+
+# The outer Docker daemon, through the socket the compose service mounts. The
+# label filter is the stand-in for per-host daemon isolation (plan 0.10.1): each
+# simulated host's agent sees only the containers labelled for it, which is what
+# keeps three agents on one shared daemon from presenting each other's
+# containers. registry_allowlist is the default single registry, and an empty
+# image_allowlist admits any reference an allowed registry serves.
+docker:
+  socket_path: /var/run/docker.sock
+  registry_allowlist:
+    - docker.io
+  image_allowlist: []
+  container_label_filter: fleetview.host=__HOST_NAME__
+
+# The deterministic playback every simulated host runs on (plan 0.10.1): the
+# four metric families come from a scenario file, so an acceptance run sees the
+# same numbers twice. The block is present on these hosts and must stay absent on
+# an operator's host, where it would replace the host's own readings; the image
+# carries all five scenarios under /opt/fleetview/fixtures/scenarios. steady
+# keeps every metric under every threshold and is the baseline the stack starts
+# in. No environment variable selects the scenario: moving a host to cpu-spike,
+# disk-fill, mem-pressure or process-crash means editing the rendered
+# /etc/fleetview/agent.yaml inside the container and restarting it, which is why
+# the entrypoint keeps a rendered file instead of re-rendering it. The seed is
+# left at 0, which keeps each scenario's own fixed seed — the five fixture
+# scenarios carry 1001-1005 — so the playback is fixed without this one value
+# having to differ per scenario.
+synthetic:
+  scenario: /opt/fleetview/fixtures/scenarios/steady.yaml
+  seed: 0

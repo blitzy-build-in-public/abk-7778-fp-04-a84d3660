@@ -1,0 +1,53 @@
+# Ruff configuration for the end-to-end acceptance suite.
+#
+# This file lives beside the suite for the same reason tests/e2e/pytest.ini does: ruff
+# resolves its configuration per checked file against the nearest config file in the
+# file's own directory or a parent, so the suite carries its own ruleset and 100-column
+# limit wherever the invocation starts — the repository root, this directory, or
+# backend/ against ../tests/e2e/. backend/pyproject.toml cannot stand in for it: its
+# per-file-ignores are rooted at `tests/**`, which matches the suite from a repository
+# root invocation but stops matching when the path reaches ruff as `../tests/e2e/`
+# from backend/, where every module then reports S101.
+#
+# The ruleset and the line length are the repository's own (backend/pyproject.toml; AAP
+# 0.14.2), restated here so this suite's gate stands on its own. Keep the two in step:
+# `ruff check --config backend/pyproject.toml tests/e2e` and `ruff format --check
+# --config backend/pyproject.toml tests/e2e` from the repository root are the form CI
+# and `make lint` run, and they must keep passing over these same files.
+
+target-version = "py312"
+# 100 columns is the repository's limit; `ruff format` is authoritative for wrapping.
+line-length = 100
+# No first-party source roots. The suite imports its two helper modules, `conftest` and
+# `support`, as top-level modules beside the tests, and the repository-root invocation
+# with backend/pyproject.toml sorts them into the third-party block (its `src` roots
+# resolve against the repository root, where neither module exists). Declaring this
+# directory as a source root would move those imports into a section of their own and
+# put the two invocations at odds over the same files.
+src = []
+
+[lint]
+select = [
+  "E",     # pycodestyle errors
+  "F",     # pyflakes
+  "W",     # pycodestyle warnings
+  "I",     # import sorting
+  "UP",    # pyupgrade
+  "B",     # flake8-bugbear
+  "ASYNC", # blocking calls in async code: the event loop must never be blocked
+  "S",     # flake8-bandit: shell use, hardcoded secrets, weak crypto
+  "SIM",   # flake8-simplify
+  "RUF",   # ruff-specific
+]
+
+[lint.per-file-ignores]
+# Every file here is a test module: it asserts (S101) and may hand its own fixtures a
+# literal test credential (S105/S106). Those are local fixture strings, never a
+# credential supplied through an environment — the same allowance backend/pyproject.toml
+# makes for backend/tests.
+"**/*.py" = ["S101", "S105", "S106"]
+
+[format]
+quote-style = "double"
+line-ending = "lf"
+docstring-code-format = true

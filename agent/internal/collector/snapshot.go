@@ -1,0 +1,1561 @@
+// Package collector builds the one snapshot each fleetview-agent report
+// carries: the four metric families, the host inventory and the services the
+// host was seen running (plan 0.4.2, 0.7.1).
+//
+// Ownership split. This package fills the collector-owned half of a report —
+// collected_at (the host clock), interval_seconds, metrics, inventory and
+// services. internal/reporter fills the other half at send time:
+// schema_version, host_id, sequence, clock_offset_ms and agent_version,
+// because it owns the token, the persisted sequence counter and the smoothed
+// clock offset. Collect therefore leaves those five fields, and the spool's
+// dropped-report count, zero; a caller reads them as "not this package's to
+// set" rather than as a missing value.
+//
+// Nothing here evaluates a threshold. Alerting is the backend's work on the
+// report it receives (plan 0.4.4): a host that scored its own metrics could
+// silence its own alerts, so this package records measurements and passes no
+// judgement on them. Nor does this package hold a Docker daemon call of its
+// own: the container inventory arrives through ContainerLister, whose
+// production implementation is internal/docker's seven-verb allowlist (plan
+// 0.4.3), and no other daemon operation is reachable from here.
+//
+// Collection is sequential on the caller's goroutine, one bounded unit per
+// report (plan 0.7.1): there is no goroutine per metric family, so a report
+// cycle has a fixed, known goroutine count whatever the host looks like. A
+// family that fails degrades only itself — a missing Docker socket, an absent
+// systemctl, an unreadable /proc entry — and Collect reports an error only
+// when there is no usable snapshot at all.
+package collector
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"math"
+	"net/netip"
+	"os"
+	"os/exec"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/shirou/gopsutil/v4/cpu"
+	"github.com/shirou/gopsutil/v4/disk"
+	"github.com/shirou/gopsutil/v4/host"
+	"github.com/shirou/gopsutil/v4/load"
+	"github.com/shirou/gopsutil/v4/mem"
+	gopsnet "github.com/shirou/gopsutil/v4/net"
+
+	"github.com/fleetview/fleetview/agent/internal/config"
+	"github.com/fleetview/fleetview/agent/internal/docker"
+	"github.com/fleetview/fleetview/agent/internal/probe"
+)
+
+// The bounds this file applies to the inventory it builds. Each is a number a
+// later change will be tempted to raise, so each states what it protects: the
+// agent runs on every production server under a 50 MB resident-set ceiling
+// (plan 0.1.1, N2) and ships one report per 30 seconds per host, so an
+// unbounded inventory list is both memory and bandwidth on every report.
+const (
+	// maxReportInterfaces bounds the interface list. Hosts running a container
+	// runtime accumulate transient veth pairs — one per container network
+	// namespace — that no consumer reads (the topology map resolves hosts by
+	// the addresses of their own interfaces), so the list is sorted by name and
+	// cut at this ceiling.
+	maxReportInterfaces = 64
+
+	// maxReportFilesystems bounds the disk family. Each entry costs one statfs
+	// per report and one series in the time-series store, so a host with a
+	// pathological number of mounts is cut at this ceiling after sorting by
+	// mount path, which keeps "/" and the other early paths in the report.
+	maxReportFilesystems = 64
+
+	// maxReportNetInterfaces bounds the network family for the same reason: one
+	// series per interface, sorted by name so the series a host publishes do
+	// not change between reports.
+	maxReportNetInterfaces = 64
+
+	// maxReportListeningPorts, maxReportConnections, maxReportProcesses and
+	// maxReportContainers are declared where the family they bound lives: the
+	// two socket ceilings in ports_conns.go, the process-table ceiling in
+	// processes.go and the container-inventory ceiling in docker_inventory.go.
+
+	// maxReportChecks bounds the health probes one report runs. Every check
+	// costs a dial, a request or a process-table scan on the host, so a
+	// misconfigured check list must not be able to stretch a report cycle past
+	// its interval. 32 matches probe.MaxConcurrentProbes, which is the number
+	// of probes the probe package runs at once: a batch at this ceiling
+	// completes in one probe timeout rather than in several.
+	maxReportChecks = 32
+
+	// interfaceUpFlag is the flag name gopsutil reports for an interface that
+	// is administratively up (net.FlagUp's spelling).
+	interfaceUpFlag = "up"
+
+	// resolvConfPath is read for a search domain when the hostname is a bare
+	// label, so the report's fqdn is a real name rather than an invented one.
+	resolvConfPath = "/etc/resolv.conf"
+
+	// serviceSignatureGeneric is the fallback signature for a listening port
+	// whose owning process matched no catalogue row (plan 0.8.1's catalogue).
+	serviceSignatureGeneric = "generic"
+
+	// probeTargetLoopback is the host an implicit per-port TCP check dials: the
+	// port is on this host by definition, and dialling the loopback address
+	// never leaves the machine.
+	probeTargetLoopback = "127.0.0.1"
+)
+
+// Snapshot is one report's payload in the shape the control plane accepts
+// (plan 0.4.2; backend/app/schemas/agent.AgentReport). Every JSON key is the
+// pydantic field name the backend reads verbatim, so a rename on either side
+// silently drops the value from every report.
+//
+// The struct is split by owner. Collect fills CollectedAt, IntervalSeconds,
+// Metrics, Inventory and Services; the reporter-owned fields above them —
+// SchemaVersion, HostID, Sequence, ClockOffsetMS, AgentVersion and
+// SpoolDropped — are zero on a snapshot this package returns.
+type Snapshot struct {
+	// SchemaVersion is the report schema version, always 1. Reporter-owned.
+	SchemaVersion int `json:"schema_version"`
+	// HostID is the agent's host identity, a ULID issued by the control plane.
+	// Reporter-owned.
+	HostID string `json:"host_id"`
+	// Sequence is the host's monotonic report counter. Reporter-owned.
+	Sequence int64 `json:"sequence"`
+	// ClockOffsetMS is the backend-minus-host offset the reporter smooths from
+	// the Date header of accepted responses. Reporter-owned.
+	ClockOffsetMS int64 `json:"clock_offset_ms"`
+	// AgentVersion is the binary's version. Reporter-owned.
+	AgentVersion string `json:"agent_version"`
+	// SpoolDropped counts the reports the agent dropped from its bounded spool
+	// since the previous accepted report; it is omitted when zero, which is the
+	// common case and the only absent-by-meaning field besides the network rates,
+	// the unmeasured CPU family and the container runtime error.
+	SpoolDropped int64 `json:"spool_dropped,omitempty"`
+
+	// CollectedAt is the sample time on the host clock, truncated to the second
+	// and serialised as RFC 3339 UTC (plan 0.4.2's "2026-05-04T10:15:30Z").
+	// Truncating to the second keeps the payload stable between runs and the
+	// backend's UtcDatetime parse unambiguous.
+	CollectedAt time.Time `json:"collected_at"`
+	// IntervalSeconds is the reporting interval actually in use, not the one the
+	// configuration asks for: the 30-second promise of plan 0.1.1 has to be
+	// observable from the payload rather than assumed.
+	IntervalSeconds int `json:"interval_seconds"`
+
+	// Metrics are the four metric families of plan 0.4.2.
+	Metrics Metrics `json:"metrics"`
+	// Inventory carries the host facts the four families cannot express.
+	Inventory Inventory `json:"inventory"`
+	// Services are the discovered services with the checks that ran against
+	// them. Always a slice, never nil, so "no services" reads as [] and never
+	// as null.
+	Services []Service `json:"services"`
+}
+
+// Metrics holds the four metric families of one report.
+//
+// The granularity is fixed by plan 0.4.2 and by cardinality: CPU is the
+// whole-host aggregate, memory is whole-host, disk is one entry per filesystem
+// and network is one entry per interface. Per-core CPU series, per-container
+// series and per-PID series are deliberately not collected: each multiplies the
+// series count with core, container and process count while no dashboard query
+// groups by them (plan 0.2.1, 0.4.4).
+type Metrics struct {
+	// Cpu is the aggregate CPU utilisation tagged cpu=cpu-total. A cycle with
+	// nothing to measure leaves it at the zero value, which CPU.IsZero reports
+	// and omitzero keeps out of the payload.
+	Cpu CPU `json:"cpu,omitzero"`
+	// Mem is whole-host memory and swap.
+	Mem Mem `json:"mem"`
+	// Disk is one entry per filesystem, never nil.
+	Disk []Disk `json:"disk"`
+	// Net is one entry per interface, never nil.
+	Net []Net `json:"net"`
+}
+
+// CPU is whole-host CPU utilisation over the interval since the previous
+// collection, as percentages of the host's aggregate capacity.
+//
+// UsageTotal is not a field: the backend derives it as 100 − usage_idle at
+// alert evaluation (plan 0.4.6), so collecting it would store a second copy of
+// a derived number. Every value is in [0, 100] — the backend's CpuMetrics
+// bounds it and rejects NaN — which is what clampPercent enforces.
+//
+// The zero CPU is not a measurement and is never published. A measured
+// interval has a positive total and its five fields partition 100, so at least
+// one of them is non-zero; an all-zero CPU can therefore only come from a cycle
+// with nothing to measure — the first collection after start, counters that
+// went backwards, a stationary or unreadable /proc/stat (see collectCPU).
+// Metrics.Cpu is tagged omitzero and IsZero names that case, so such a report
+// carries no cpu member at all: the backend writes no CPU point, publishes no
+// cpu_percent and judges no CPU rule for that cycle, instead of deriving a
+// busy-looking 100 − 0 = 100% from an idle share nobody measured (plan 0.4.2,
+// 0.4.6). The baseline is still recorded on that cycle, so the next report is
+// the first true measurement.
+type CPU struct {
+	UsageUser   float64 `json:"usage_user"`
+	UsageSystem float64 `json:"usage_system"`
+	UsageIdle   float64 `json:"usage_idle"`
+	UsageIowait float64 `json:"usage_iowait"`
+	UsageSteal  float64 `json:"usage_steal"`
+}
+
+// IsZero reports whether no CPU measurement exists for this cycle.
+//
+// Go's encoding/json calls it for the omitzero tag on Metrics.Cpu, which is what
+// keeps the cpu member out of a report whose cycle had nothing to measure (see
+// CPU). It cannot fire on a measurement: the five fields of a measured interval
+// partition 100, so the largest of them is at least 20 and cannot round to zero.
+func (c CPU) IsZero() bool {
+	return c.UsageUser == 0 && c.UsageSystem == 0 && c.UsageIdle == 0 &&
+		c.UsageIowait == 0 && c.UsageSteal == 0
+}
+
+// Mem is whole-host memory and swap, in percent and bytes.
+type Mem struct {
+	UsedPercent     float64 `json:"used_percent"`
+	UsedBytes       uint64  `json:"used_bytes"`
+	AvailableBytes  uint64  `json:"available_bytes"`
+	TotalBytes      uint64  `json:"total_bytes"`
+	CachedBytes     uint64  `json:"cached_bytes"`
+	SwapUsedPercent float64 `json:"swap_used_percent"`
+}
+
+// Disk is one filesystem's usage. Path is the mount point and is what a disk
+// threshold rule targets, so each breaching mount opens its own alert instance
+// in the backend (plan 0.4.6) rather than moving an existing one.
+//
+// tmpfs is collected like any other filesystem and left out of alert
+// evaluation by the backend (plan 0.4.4): a memory-backed mount has no
+// meaningful "disk full" threshold, and the alert decision is not this
+// package's to make.
+type Disk struct {
+	Device      string  `json:"device"`
+	Path        string  `json:"path"`
+	Fstype      string  `json:"fstype"`
+	UsedPercent float64 `json:"used_percent"`
+	UsedBytes   uint64  `json:"used_bytes"`
+	FreeBytes   uint64  `json:"free_bytes"`
+	TotalBytes  uint64  `json:"total_bytes"`
+	InodesFree  uint64  `json:"inodes_free"`
+}
+
+// Net is one network interface's throughput and error counters.
+//
+// RecvBPS and SentBPS are bytes per second averaged over the interval since the
+// previous collection. They are pointers because "no measurement" and "zero
+// bytes per second" are different facts, and omitempty keeps an absent rate out
+// of the payload instead of writing null. The backend's NetMetrics declares
+// both rates required, so an emitted point always carries them: collectNet
+// emits no point at all for the cycle that has no baseline (see collectNet),
+// and zero is never written in place of an unknown rate.
+//
+// RecvErrors and SentErrors are cumulative counters since boot — the backend
+// reads their delta — which is why they need no baseline of their own.
+type Net struct {
+	Interface  string   `json:"interface"`
+	RecvBPS    *float64 `json:"recv_bps,omitempty"`
+	SentBPS    *float64 `json:"sent_bps,omitempty"`
+	RecvErrors uint64   `json:"recv_errors"`
+	SentErrors uint64   `json:"sent_errors"`
+}
+
+// Inventory is the host facts a report carries beyond the four metric families
+// (plan 0.4.2). Service discovery, topology and uptime cannot be computed from
+// CPU, memory, disk and network alone, which is why the agent also reports what
+// it runs and what it listens on.
+//
+// Two fields are additive to the literal plan 0.4.2 payload: Systemd and
+// ContainerRuntimeError. Both are mirrored by the backend's InventoryBlock
+// (backend/app/schemas/agent.py) under the same JSON keys, so the control plane
+// reads back the same values the agent reports here.
+type Inventory struct {
+	// Hostname is the host's short name. It is required by the backend model
+	// and is empty only on a host whose /proc refused the lookup.
+	Hostname string `json:"hostname"`
+	// FQDN is the fully qualified name, derived without a DNS lookup (see
+	// deriveFQDN).
+	FQDN string `json:"fqdn"`
+	// OS is the distribution name and version ("Debian GNU/Linux 13 (trixie)").
+	OS string `json:"os"`
+	// Kernel is the kernel release ("6.12.9-amd64").
+	Kernel string `json:"kernel"`
+	// Arch is the machine architecture ("amd64").
+	Arch string `json:"arch"`
+	// BootTime is when the host booted, in UTC. A zero value means the lookup
+	// failed; the backend's model treats the field as optional.
+	BootTime time.Time `json:"boot_time"`
+	// UptimeSeconds is the host's uptime in seconds.
+	UptimeSeconds uint64 `json:"uptime_seconds"`
+	// Load1, Load5 and Load15 are the kernel load averages.
+	Load1  float64 `json:"load1"`
+	Load5  float64 `json:"load5"`
+	Load15 float64 `json:"load15"`
+
+	// Interfaces are the host's network interfaces with their addresses.
+	Interfaces []Interface `json:"interfaces"`
+	// ListeningPorts are the sockets the host waits for connections on.
+	ListeningPorts []ListeningPort `json:"listening_ports"`
+	// Connections are the host's established TCP connections.
+	Connections []Connection `json:"connections"`
+	// Processes is the host's process table.
+	Processes []Process `json:"processes"`
+	// Units are the host's systemd service units; empty on a host without
+	// systemd.
+	Units []Unit `json:"units"`
+	// Containers are the containers the allowlisted Docker client listed.
+	Containers []Container `json:"containers"`
+	// LogSources are the configured log files as the agent currently sees them.
+	LogSources []LogSourceInfo `json:"log_sources"`
+
+	// Systemd records whether the host has systemd at all (plan 0.4.3: "the
+	// inventory reports systemd: false with an empty unit list"). The backend
+	// model declares it, and a host that predates the field is read as true.
+	//
+	// The load-bearing fallback signal is an empty Units slice plus a service
+	// whose unit is empty: a backend that ignored this key would still see that
+	// no unit was matched, which is what discovery and the deploy path act on.
+	Systemd bool `json:"systemd"`
+
+	// ContainerRuntimeError carries the stable code "runtime_unavailable" when
+	// the Docker daemon could not be reached, and is empty otherwise (plan
+	// 0.3.3: the container surface shows "runtime unavailable" for that host
+	// instead of an empty panel).
+	//
+	// It is additive to the literal plan 0.4.2 payload and is mirrored by the
+	// backend's InventoryBlock (backend/app/schemas/agent.py) under the same
+	// JSON key, so a reader of the stored report can tell an empty host from an
+	// unreachable daemon. It is omitted when empty, which is the normal case.
+	ContainerRuntimeError string `json:"container_runtime_error,omitempty"`
+}
+
+// Interface is one network interface with its addresses and link state —
+// plan 0.4.2's "network interfaces with MAC, IPv4 and IPv6 addresses and
+// up/down state".
+//
+// Two address views travel in one payload and are filled from one scan, so they
+// cannot disagree. Addresses is the backend's contract: app.schemas.agent
+// declares InterfaceInfo.addresses and the topology service resolves inter-host
+// edges from those literals, so every address the interface holds is listed
+// there as an unscoped IPv4 or IPv6 literal. IPv4 and IPv6 are the per-family
+// slices plan 0.4.2 describes, kept beside it because that is the payload shape
+// the plan names; the backend ignores unknown keys.
+//
+// MAC is empty on an interface that has none, which is the loopback interface's
+// case.
+type Interface struct {
+	Name      string   `json:"name"`
+	MAC       string   `json:"mac"`
+	Addresses []string `json:"addresses"`
+	IPv4      []string `json:"ipv4"`
+	IPv6      []string `json:"ipv6"`
+	Up        bool     `json:"up"`
+}
+
+// ListeningPort is one listening socket and the process that owns it.
+//
+// Protocol is "tcp" or "udp", the two values the backend's ListeningPort
+// Literal admits, so the address family is carried by the address and not by
+// the protocol name: an IPv6 listener reports "tcp" with an IPv6 literal in
+// Address.
+//
+// PID 0 means the owner could not be identified — typically a socket held by
+// another user whose /proc entry the agent may not read. Such a socket is
+// reported with PID 0 and an empty process name and never dropped: a port the
+// host listens on is a fact about the host whatever its owner, and the topology
+// map is built from exactly these rows (plan 0.4.8).
+type ListeningPort struct {
+	Protocol    string `json:"protocol"`
+	Address     string `json:"address"`
+	Port        uint16 `json:"port"`
+	PID         int32  `json:"pid"`
+	ProcessName string `json:"process"`
+}
+
+// Connection is one established TCP connection with both endpoints.
+//
+// Protocol is part of the backend's ConnectionInfo and is recorded as "tcp";
+// the field is additive to the shape plan 0.4.2 sketches, and the backend
+// requires it.
+type Connection struct {
+	Protocol      string `json:"protocol"`
+	LocalAddress  string `json:"local_address"`
+	LocalPort     uint16 `json:"local_port"`
+	RemoteAddress string `json:"remote_address"`
+	RemotePort    uint16 `json:"remote_port"`
+	State         string `json:"state"`
+	PID           int32  `json:"pid"`
+	ProcessName   string `json:"process"`
+}
+
+// Process is one row of the host's process table.
+//
+// CmdlineHash is the SHA-256 hex of the argument vector, never the vector
+// itself (plan 0.4.2): a command line routinely carries a password, a token or
+// a connection string, and an inventory that travels to the control plane and
+// on to a dashboard is not the place for one. It is empty when the vector could
+// not be read, which is the case for every kernel thread.
+type Process struct {
+	PID         int32     `json:"pid"`
+	PPID        int32     `json:"ppid"`
+	Name        string    `json:"name"`
+	User        string    `json:"user"`
+	CPUPercent  float64   `json:"cpu_percent"`
+	RSSBytes    uint64    `json:"rss_bytes"`
+	StartTime   time.Time `json:"start_time"`
+	CmdlineHash string    `json:"cmdline_hash"`
+}
+
+// Container is one container on the host, running or stopped (plan 0.4.2).
+// Its fields mirror internal/docker's Container: this package makes no daemon
+// call, it copies what the allowlisted client listed.
+//
+// Ports carry the keys the dashboard's ContainerPort type and
+// app.schemas.containers.ContainerPort both declare — private_port, public_port,
+// type and ip — which is also what internal/docker's Port marshals under, so a
+// port object reads the same in a report and in a docker.list answer.
+type Container struct {
+	ID             string            `json:"id"`
+	Name           string            `json:"name"`
+	Image          string            `json:"image"`
+	ImageDigest    string            `json:"image_digest"`
+	State          string            `json:"state"`
+	Status         string            `json:"status"`
+	Ports          []ContainerPort   `json:"ports"`
+	Labels         map[string]string `json:"labels"`
+	ComposeProject string            `json:"compose_project"`
+}
+
+// ContainerPort is one port a container exposes or publishes. Protocol is the
+// daemon's port type ("tcp", "udp", "sctp") and travels under the JSON key
+// "type", which is the name the dashboard reads.
+type ContainerPort struct {
+	PrivatePort uint16 `json:"private_port"`
+	PublicPort  uint16 `json:"public_port"`
+	Protocol    string `json:"type"`
+	IP          string `json:"ip"`
+}
+
+// LogSourceInfo is one configured log source as the agent currently sees it on
+// disk (plan 0.4.2: "the configured log sources with current path, size and
+// inode").
+//
+// Inode is the identity the tailer follows across a rename-and-create
+// rotation. A size and inode of zero mean the path did not yield a regular
+// file to stat — it does not exist yet, the agent may not read it, or it names
+// something that is not a regular file at all (a directory, a FIFO, a socket
+// or a device), which the tailer refuses to follow. That is a state the
+// operator needs to see rather than a source that silently disappears from the
+// inventory, and a directory's own st_size must not be reported as the
+// source's size: the operator would see a source with a size and no lines
+// instead of a source being refused.
+type LogSourceInfo struct {
+	ID        string `json:"id"`
+	Path      string `json:"path"`
+	SizeBytes int64  `json:"size_bytes"`
+	Inode     uint64 `json:"inode"`
+}
+
+// Service is one service the host was seen running, described from the fixed
+// signature catalogue (plan 0.4.2's services[]).
+//
+// The catalogue is code, not configuration: a signature states how nginx or
+// redis looks on a Linux host, so it ships with the agent and changing it is a
+// change to this file. The backend's discovery service stays authoritative for
+// which services exist for a host, their health transitions and their history
+// (plan 0.7.1); what is inferred here only describes what the host runs in the
+// report it sends.
+type Service struct {
+	Signature string `json:"signature"`
+	// Unit is the systemd unit that matched and is empty when the host has no
+	// systemd or the match came from a process or a listening port. A unit name
+	// is never invented for a host without systemd (plan 0.4.3, 0.10.1).
+	Unit string `json:"unit"`
+	// State is the matched unit's active_state when a unit matched, "active"
+	// when a running process or an open listening port matched, and "unknown"
+	// when only a configured check referenced the service.
+	State string `json:"state"`
+	// Ports are the listening ports attributable to this service, ascending.
+	Ports []int `json:"ports"`
+	// Checks are the probe results that ran for this service. Empty, never nil,
+	// when none ran, so the report carries [] and not null.
+	Checks []ServiceCheckResult `json:"checks"`
+}
+
+// ServiceCheckResult is the outcome of one health check for a service, in the
+// shape plan 0.4.2 prints: {"name":"http","status":"ok","latency_ms":4}.
+//
+// Detail is probe.Result's stable reason code and is absent when the check
+// answered ok — the same absence rule probe.Result applies to its own JSON —
+// which is what lets the backend store the reason in
+// services_health_events.detail without storing an empty string for a healthy
+// check.
+type ServiceCheckResult struct {
+	Name      string `json:"name"`
+	Status    string `json:"status"`
+	LatencyMS int64  `json:"latency_ms"`
+	Detail    string `json:"detail,omitempty"`
+}
+
+// ContainerLister is the one thing this package needs from the Docker world:
+// the allowlisted container inventory (internal/docker.Client satisfies it).
+// Declaring the interface here rather than importing a wider type is what keeps
+// internal/docker's seven-verb allowlist the only daemon surface the agent's
+// container path compiles in (plan 0.4.3), and it lets a test supply a literal
+// container list.
+type ContainerLister interface {
+	List(ctx context.Context) ([]docker.Container, error)
+}
+
+// Deps carries every external seam so a test substitutes hand-written fakes for
+// what a build machine does not have: a Docker daemon, systemd, a controlled
+// clock. A nil field means the production default.
+//
+// The seams are here and not on the per-family helpers because those helpers
+// take their narrow source as an argument (see collectCPU and its siblings),
+// which is what lets a test hand a helper literal gopsutil stat structs without
+// owning a Collector's wiring at all.
+type Deps struct {
+	// Containers supplies the container inventory. Nil means no container
+	// section at all: the report carries containers: [] and no runtime error,
+	// which is what an agent with no Docker client configured reports.
+	Containers ContainerLister
+	// Conns reads the host's socket table; nil means socketTable, one gopsutil
+	// "all" read. A test supplies a table built in code so the socket rules are
+	// exercised without depending on what the host happens to be listening on.
+	Conns connSource
+	// IOCounters reads the host's per-interface byte and error counters; nil
+	// means gopsutil's IOCountersWithContext. A test supplies counter pairs it
+	// chose so the network rates are measured over a known interval, and a
+	// failing source so the family's degradation is shown rather than assumed.
+	IOCounters func(context.Context, bool) ([]gopsnet.IOCountersStat, error)
+	// Interfaces reads the host's network interfaces; nil means gopsutil's
+	// InterfacesWithContext.
+	Interfaces func(context.Context) (gopsnet.InterfaceStatList, error)
+	// Probe runs the batched health checks; nil means probe.Run.
+	Probe func(context.Context, []probe.Check) []probe.Result
+	// CPUTimes supplies the cumulative CPU-time counters; nil means
+	// cpu.TimesWithContext. A build machine always has /proc/stat, so without
+	// this seam the CPU section's failure path in Collect is unreachable from a
+	// test: a CPU read that fails degrades that section alone (see Collect).
+	CPUTimes func(context.Context, bool) ([]cpu.TimesStat, error)
+	// Clock supplies the sample time and the network rate's elapsed time; nil
+	// means time.Now.
+	Clock func() time.Time
+	// LookPath resolves systemctl once, at construction; nil means
+	// exec.LookPath.
+	LookPath func(string) (string, error)
+}
+
+// checkRun is the last time a configured health check ran and what it answered,
+// kept so a check with an interval_seconds of its own is probed on its cadence
+// while still reporting a result on every report.
+type checkRun struct {
+	at     time.Time
+	result ServiceCheckResult
+}
+
+// processBaseline is one process's cumulative CPU time at a moment in time.
+// The map of them is rebuilt from each collection's samples, so the state is
+// bounded by the host's process count and never accumulates dead pids.
+type processBaseline struct {
+	at         time.Time
+	cpuSeconds float64
+}
+
+// Collector builds one snapshot per report call. It is constructed once from an
+// immutable *config.Config, holds the baselines that must survive between
+// collections and is safe for concurrent use: Collect serialises the baseline
+// work under one mutex, which is what keeps a CPU or network rate from
+// subtracting the same pair of counters twice.
+type Collector struct {
+	cfg      *config.Config
+	interval time.Duration
+	// logSources and serviceChecks are copies of the configuration's slices,
+	// taken at construction: the configuration is immutable (plan 0.14.1), and a
+	// copy means this package never holds a caller's slice.
+	logSources    []config.LogSource
+	serviceChecks []config.ServiceCheck
+
+	containers ContainerLister
+	conns      connSource
+	ioCounters func(context.Context, bool) ([]gopsnet.IOCountersStat, error)
+	interfaces func(context.Context) (gopsnet.InterfaceStatList, error)
+	probe      func(context.Context, []probe.Check) []probe.Result
+	cpuTimes   func(context.Context, bool) ([]cpu.TimesStat, error)
+	clock      func() time.Time
+	lookPath   func(string) (string, error)
+
+	// systemdPath and systemdOK are the result of the one-time systemctl probe
+	// New performs. Nothing re-runs it: a host does not grow systemd part way
+	// through its uptime, and a probe per report would fork a process every 30
+	// seconds to answer a question whose answer cannot change.
+	systemdPath  string
+	systemdOK    bool
+	runSystemctl systemctlRunner
+
+	// mu guards the collection state below. Collect runs its families
+	// sequentially on the caller's goroutine, so the mutex is not for the normal
+	// path: it is what makes two concurrent Collect calls on one Collector
+	// correct rather than merely unlikely.
+	mu              sync.Mutex
+	cpuBaseline     *cpu.TimesStat
+	netBaseline     map[string]netBaselineSample
+	processBaseline map[int32]processBaseline
+	checkRuns       map[string]checkRun
+
+	// portsSkipped counts the socket-table rows dropped since New because
+	// their port could not be represented in the report's uint16 port fields
+	// (see collectPorts in ports_conns.go). It is a diagnostic and not report
+	// content — the payload has no field for it — so it is read under the same
+	// mutex and nowhere else: a non-zero count says the host's socket table is
+	// answering with rows this agent cannot publish, which is a different fact
+	// from a host that listens on nothing.
+	portsSkipped uint64
+}
+
+// New builds the collector for one host from its validated configuration.
+//
+// It copies what it needs from the configuration, fills every nil Deps field
+// with its production default and performs the one-time systemctl probe, so
+// SystemdAvailable answers from a cached fact for the rest of the process's
+// life. The only error it returns is a nil configuration: everything else this
+// package depends on — a Docker daemon, a log path, a systemd unit — is looked
+// for when it is used, because their absence is a fact about the host and not a
+// reason for the agent to refuse to start.
+func New(cfg *config.Config, deps Deps) (*Collector, error) {
+	if cfg == nil {
+		return nil, errors.New("collector: a configuration is required")
+	}
+	c := &Collector{
+		cfg:             cfg,
+		interval:        cfg.ReportInterval.Duration(),
+		logSources:      slices.Clone(cfg.LogSources),
+		serviceChecks:   slices.Clone(cfg.ServiceChecks),
+		containers:      deps.Containers,
+		conns:           deps.Conns,
+		ioCounters:      deps.IOCounters,
+		interfaces:      deps.Interfaces,
+		probe:           deps.Probe,
+		cpuTimes:        deps.CPUTimes,
+		clock:           deps.Clock,
+		lookPath:        deps.LookPath,
+		netBaseline:     make(map[string]netBaselineSample),
+		processBaseline: make(map[int32]processBaseline),
+		checkRuns:       make(map[string]checkRun),
+	}
+	if c.interval <= 0 {
+		// A configuration built in code rather than loaded from YAML has no
+		// default applied, and a zero interval would divide by zero in the
+		// network rate. The documented default is the only honest substitute.
+		c.interval = config.DefaultReportInterval
+	}
+	if c.probe == nil {
+		c.probe = probe.Run
+	}
+	if c.cpuTimes == nil {
+		c.cpuTimes = cpu.TimesWithContext
+	}
+	if c.clock == nil {
+		c.clock = time.Now
+	}
+	if c.lookPath == nil {
+		c.lookPath = exec.LookPath
+	}
+	c.runSystemctl = c.execSystemctl
+
+	// The one-time probe is a path lookup, not a command: nothing runs unless
+	// the binary is there, and the path it resolves to is the one every later
+	// `systemctl show` uses. No shell is involved anywhere in this path (plan
+	// 0.4.3): the binary is executed directly with an argv array.
+	if path, err := c.lookPath("systemctl"); err == nil && path != "" {
+		c.systemdPath = path
+		c.systemdOK = true
+	}
+	return c, nil
+}
+
+// SystemdAvailable reports whether the host has systemctl, from the probe New
+// performed. internal/channel's deploy runner reads it to refuse a
+// service_kind=systemd target with systemd_unavailable before any git work
+// (plan 0.4.3).
+func (c *Collector) SystemdAvailable() bool {
+	return c != nil && c.systemdOK
+}
+
+// now reads the collector's clock. A Collector built by New always has one; the
+// fallback keeps a Collector assembled by hand in a test from panicking on a
+// nil seam rather than reporting the wall clock it would have used anyway.
+func (c *Collector) now() time.Time {
+	if c.clock != nil {
+		return c.clock()
+	}
+	return time.Now()
+}
+
+// intervalSeconds is the interval a report declares: rounded down to whole
+// seconds because the payload field is an integer, and floored at 1 because the
+// backend validates interval_seconds >= 1.
+func (c *Collector) intervalSeconds() int {
+	secs := int(c.interval / time.Second)
+	if secs < 1 {
+		return 1
+	}
+	return secs
+}
+
+// Collect builds one snapshot: the host's facts, the four metric families, the
+// inventory and the discovered services, each measured in this cycle.
+//
+// It returns an error only when the snapshot is unusable as a whole: a nil
+// receiver or configuration, or a context that was already cancelled before
+// anything was collected. Every other failure degrades the one section it
+// belongs to — the Docker daemon being unreachable leaves the rest of the
+// report intact and sets Inventory.ContainerRuntimeError — because a host with
+// no Docker, or with one unreadable /proc entry, still has metrics worth
+// reporting.
+//
+// The families run one after another on the caller's goroutine with a context
+// check between them: a cancelled collection returns what it has rather than
+// starting new work, and the goroutine count of a report cycle stays fixed at
+// one (plan 0.7.1).
+func (c *Collector) Collect(ctx context.Context) (Snapshot, error) {
+	if c == nil || c.cfg == nil {
+		return Snapshot{}, errors.New("collector: nil configuration")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, fmt.Errorf("collector: collection cancelled before it started: %w", err)
+	}
+
+	snap := Snapshot{
+		CollectedAt:     c.now().UTC().Truncate(time.Second),
+		IntervalSeconds: c.intervalSeconds(),
+		Metrics: Metrics{
+			Disk: []Disk{},
+			Net:  []Net{},
+		},
+		Inventory: Inventory{
+			Interfaces:     []Interface{},
+			ListeningPorts: []ListeningPort{},
+			Connections:    []Connection{},
+			Processes:      []Process{},
+			Units:          []Unit{},
+			Containers:     []Container{},
+			LogSources:     []LogSourceInfo{},
+			Systemd:        c.systemdOK,
+		},
+		Services: []Service{},
+	}
+
+	if facts, err := c.collectHost(ctx, host.InfoWithContext, load.AvgWithContext); err == nil {
+		snap.Inventory.Hostname = facts.hostname
+		snap.Inventory.FQDN = facts.fqdn
+		snap.Inventory.OS = facts.os
+		snap.Inventory.Kernel = facts.kernel
+		snap.Inventory.Arch = facts.arch
+		snap.Inventory.BootTime = facts.bootTime
+		snap.Inventory.UptimeSeconds = facts.uptimeSeconds
+		snap.Inventory.Load1 = facts.load1
+		snap.Inventory.Load5 = facts.load5
+		snap.Inventory.Load15 = facts.load15
+	}
+	if ctx.Err() != nil {
+		return snap, nil
+	}
+
+	// The CPU section degrades alone: a /proc/stat that cannot be read leaves
+	// this report's CPU at the zero value collectCPU returns for a cycle with no
+	// measurement — never a counter-since-boot average — which omitzero keeps out
+	// of the payload so no consumer derives 100% busy from it, and every other
+	// family intact (plan 0.7.1).
+	cpuTimes := c.cpuTimes
+	if cpuTimes == nil {
+		cpuTimes = cpu.TimesWithContext
+	}
+	if v, err := c.collectCPU(ctx, cpuTimes); err == nil {
+		snap.Metrics.Cpu = v
+	}
+	if ctx.Err() != nil {
+		return snap, nil
+	}
+
+	if v, err := c.collectMem(ctx, mem.VirtualMemoryWithContext, mem.SwapMemoryWithContext); err == nil {
+		snap.Metrics.Mem = v
+	}
+	if v, err := c.collectDisks(ctx, disk.PartitionsWithContext, disk.UsageWithContext); err == nil {
+		snap.Metrics.Disk = v
+	}
+	ioCounters := c.ioCounters
+	if ioCounters == nil {
+		ioCounters = gopsnet.IOCountersWithContext
+	}
+	if v, err := c.collectNet(ctx, ioCounters, c.now); err == nil {
+		snap.Metrics.Net = v
+	}
+	if ctx.Err() != nil {
+		return snap, nil
+	}
+
+	ifaces := c.interfaces
+	if ifaces == nil {
+		ifaces = gopsnet.InterfacesWithContext
+	}
+	if v, err := c.collectInterfaces(ctx, ifaces); err == nil {
+		snap.Inventory.Interfaces = v
+	}
+	if v, err := c.collectProcesses(ctx, c.processesWithContext); err == nil {
+		snap.Inventory.Processes = v
+	}
+	if ctx.Err() != nil {
+		return snap, nil
+	}
+
+	// The socket families are read after the processes so a socket's owner can
+	// be named from the table already in hand instead of reading /proc again
+	// per socket. Both lists come from one read of the kernel's socket table
+	// (see socketTable in ports_conns.go).
+	owners := processNamesByPID(snap.Inventory.Processes)
+	conns := c.conns
+	if conns == nil {
+		conns = socketTable
+	}
+	if listening, established, err := c.collectPorts(ctx, conns, owners); err == nil {
+		snap.Inventory.ListeningPorts = listening
+		snap.Inventory.Connections = established
+	}
+
+	// The unit list is collected only on a host that has systemd: the probe is
+	// cached, so this is a fact and not a second attempt (plan 0.4.3).
+	if c.systemdOK {
+		run := c.runSystemctl
+		if run == nil {
+			run = c.execSystemctl
+		}
+		if v, err := c.collectUnits(ctx, run); err == nil {
+			snap.Inventory.Units = v
+		}
+	}
+
+	// The container section degrades on its own (plan 0.3.3): an unreachable
+	// daemon sets Inventory.ContainerRuntimeError and leaves every other family
+	// intact, so a host without Docker still reports its metrics.
+	containers, runtimeErr, containerErr := c.collectContainers(ctx, c.containers, c.containerLabelMatcher())
+	if containerErr != nil {
+		// collectContainers returns an error only for this package's own misuse
+		// (a nil label matcher), which the section still degrades rather than
+		// discarding a report that carries every other family.
+		containers, runtimeErr = []Container{}, string(docker.CodeRuntimeUnavailable)
+	}
+	snap.Inventory.Containers = containers
+	snap.Inventory.ContainerRuntimeError = runtimeErr
+
+	snap.Inventory.LogSources = c.collectLogSources(os.Stat)
+
+	if ctx.Err() != nil {
+		return snap, nil
+	}
+	snap.Services = c.inferServices(ctx, &snap.Inventory)
+	return snap, nil
+}
+
+// hostFacts is the host-level metadata a report carries: who the host is, what
+// it runs and how long it has been up. The unexported type exists so collectHost
+// returns its values in one place rather than through seven result parameters.
+type hostFacts struct {
+	hostname      string
+	fqdn          string
+	os            string
+	kernel        string
+	arch          string
+	bootTime      time.Time
+	uptimeSeconds uint64
+	load1         float64
+	load5         float64
+	load15        float64
+}
+
+// collectHost gathers the host's identity, platform, boot time and load
+// averages from the two gopsutil calls that answer them (plan 0.4.2's "Host
+// facts beyond the named metrics").
+//
+// The load average is best-effort: a host whose /proc/loadavg is unreadable
+// still reports its identity, and the three load fields stay zero rather than
+// failing the whole host section over a figure nothing alerts on. The identity
+// call is not: without it there is nothing to report, so its failure is
+// returned, and Collect leaves the section empty.
+func (c *Collector) collectHost(
+	ctx context.Context,
+	info func(context.Context) (*host.InfoStat, error),
+	avg func(context.Context) (*load.AvgStat, error),
+) (hostFacts, error) {
+	stat, err := info(ctx)
+	if err != nil {
+		return hostFacts{}, fmt.Errorf("collector: host info: %w", err)
+	}
+	if stat == nil {
+		return hostFacts{}, errors.New("collector: host info: empty answer")
+	}
+	facts := hostFacts{
+		hostname:      stat.Hostname,
+		fqdn:          deriveFQDN(stat.Hostname, readResolvConf()),
+		os:            describeOS(stat),
+		kernel:        stat.KernelVersion,
+		arch:          stat.KernelArch,
+		uptimeSeconds: stat.Uptime,
+	}
+	if facts.arch == "" {
+		facts.arch = runtime.GOARCH
+	}
+	if stat.BootTime > 0 {
+		facts.bootTime = time.Unix(int64(stat.BootTime), 0).UTC()
+	}
+	if a, err := avg(ctx); err == nil && a != nil {
+		facts.load1 = nonNegativeRate(a.Load1)
+		facts.load5 = nonNegativeRate(a.Load5)
+		facts.load15 = nonNegativeRate(a.Load15)
+	}
+	return facts, nil
+}
+
+// describeOS renders the host's operating system the way plan 0.4.2's example
+// does ("Debian GNU/Linux 13 (trixie)") from gopsutil's two platform fields:
+// Platform is the distribution's own name and PlatformVersion its version
+// string. The version is appended only when the name does not already carry it,
+// because some distributions repeat it and "Debian 13 13" is worse than either
+// half.
+func describeOS(stat *host.InfoStat) string {
+	name := strings.TrimSpace(stat.Platform)
+	version := strings.TrimSpace(stat.PlatformVersion)
+	switch {
+	case name == "" && version == "":
+		return strings.TrimSpace(stat.OS)
+	case name == "":
+		return version
+	case version == "" || strings.Contains(name, version):
+		return name
+	default:
+		return name + " " + version
+	}
+}
+
+// readResolvConf returns /etc/resolv.conf's contents, or nil when it cannot be
+// read. It is a best-effort read on the host's own file: no network call is
+// made, and a failure loses only the domain part of the report's fqdn.
+func readResolvConf() []byte {
+	data, err := os.ReadFile(resolvConfPath)
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+// deriveFQDN produces the host's fully qualified name without a DNS lookup.
+// gopsutil v4 reports no FQDN, so it is derived from what the host itself
+// states: a hostname that already carries a dot is its own FQDN, and a bare
+// label is qualified with the first domain /etc/resolv.conf names (the `domain`
+// or `search` directive). When neither exists the hostname is returned
+// unchanged, because an invented domain would be worse than a short name.
+func deriveFQDN(hostname string, resolvConf []byte) string {
+	name := strings.TrimSpace(hostname)
+	if name == "" {
+		return ""
+	}
+	if strings.Contains(name, ".") {
+		return strings.TrimSuffix(name, ".")
+	}
+	for _, domain := range resolvConfDomains(string(resolvConf)) {
+		if domain != "" {
+			return name + "." + strings.Trim(domain, ".")
+		}
+	}
+	return name
+}
+
+// resolvConfDomains returns the domain and search directives of a resolv.conf
+// in the order they appear. Both may be present — the file format allows it
+// even though resolvers use the last one — so both are returned as candidates
+// and the caller takes the first.
+func resolvConfDomains(text string) []string {
+	var domains []string
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		for _, marker := range [...]string{"#", ";"} {
+			if i := strings.Index(line, marker); i >= 0 {
+				line = strings.TrimSpace(line[:i])
+			}
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		switch fields[0] {
+		case "domain":
+			domains = append(domains, fields[1])
+		case "search":
+			domains = append(domains, fields[1:]...)
+		}
+	}
+	return domains
+}
+
+// collectLogSources reports what the agent can see of each configured log
+// source: the file's current size and inode, the identity the tailer follows
+// across a rename-and-create rotation. Only a regular file has a size and inode
+// to report: a source whose path is missing, unreadable or names something
+// other than a regular file — a directory, a FIFO, a socket or a device, which
+// the tailer refuses at open — still gets an entry with a zero size and inode,
+// so an operator sees that it is configured and not being tailed rather than
+// watching it vanish from the inventory. The list stays in configuration
+// order, which makes two reports of an unchanged host compare equal.
+func (c *Collector) collectLogSources(stat func(string) (os.FileInfo, error)) []LogSourceInfo {
+	out := make([]LogSourceInfo, 0, len(c.logSources))
+	for _, source := range c.logSources {
+		entry := LogSourceInfo{ID: source.ID, Path: source.Path}
+		if info, err := stat(source.Path); err == nil && info != nil && info.Mode().IsRegular() {
+			entry.SizeBytes = info.Size()
+			entry.Inode = inodeOf(info)
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// inodeOf reads the inode number out of a FileInfo's underlying stat. A
+// FileInfo that did not come from a stat — a test's fake — yields 0, which is
+// the "unknown" value LogSourceInfo.Inode documents.
+func inodeOf(info os.FileInfo) uint64 {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		return st.Ino
+	}
+	return 0
+}
+
+// processNamesByPID indexes a process table by pid, so a socket's owner is a
+// map lookup instead of another /proc read.
+func processNamesByPID(processes []Process) map[int32]string {
+	owners := make(map[int32]string, len(processes))
+	for _, proc := range processes {
+		if proc.PID <= 0 || proc.Name == "" {
+			continue
+		}
+		owners[proc.PID] = proc.Name
+	}
+	return owners
+}
+
+// clampPercent makes a percentage safe for the wire. The backend's metric
+// models reject NaN, infinities and values outside [0, 100]
+// (app.schemas.agent, allow_inf_nan=False), and one rejected value fails the
+// whole report, so a non-finite or out-of-range computation becomes the nearest
+// defensible value rather than travelling. Values are rounded to two decimals:
+// a report stays small, and two hosts on identical hardware compare equal.
+func clampPercent(value float64) float64 {
+	rounded := nonNegativeRate(value)
+	if rounded > 100 {
+		return 100
+	}
+	return rounded
+}
+
+// nonNegativeRate makes a measurement safe for a float field that must not be
+// negative, infinite or NaN — a process's CPU percentage, a network rate, a load
+// average. It is not clamped at 100: a process can consume a whole core per
+// thread and a network rate has no ceiling, so both legitimately exceed it.
+func nonNegativeRate(value float64) float64 {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+		return 0
+	}
+	return math.Round(value*100) / 100
+}
+
+// statusUnknown is the status a check carries when it did not run: the probe
+// package never produces it, and the backend's ServiceCheckResult defaults to
+// it, so a check that was due but did not fit the report's probe budget is
+// reported as unknown rather than as a healthy ok.
+const statusUnknown = "unknown"
+
+// serviceSignature is one row of the fixed service catalogue: the unit names,
+// process names and ports that identify a service on a Linux host.
+//
+// The catalogue is code, not configuration. A signature is a reviewed statement
+// about how nginx or redis looks on a host, so it ships with the agent and a
+// change to it is a change to this file; an operator who runs something the
+// catalogue does not know gets the generic row rather than a per-host config
+// file. The backend's discovery service remains authoritative for the service
+// records, the health transitions and the history (plan 0.7.1).
+type serviceSignature struct {
+	signature string
+	units     []string
+	processes []string
+	ports     []int
+}
+
+// serviceCatalogue is the whole of the signature list, in a fixed order so a
+// report's services[] is deterministic. "generic" is not a row here: it is the
+// fallback for what no row matched, assembled per host by inferServices.
+var serviceCatalogue = [...]serviceSignature{
+	// nginx lists 8080 alongside its standard ports because the local stack's
+	// nginx listens there (plan 0.10.1) and the agent runs unprivileged, so it
+	// cannot name the owner of a root-owned socket: the port has to be
+	// identified by the catalogue rather than by the process table. The
+	// backend's catalogue carries the same three ports.
+	{signature: "nginx", units: []string{"nginx.service"}, processes: []string{"nginx"}, ports: []int{80, 443, 8080}},
+	{signature: "postgres", units: []string{"postgresql.service"}, processes: []string{"postgres"}, ports: []int{5432}},
+	{signature: "redis", units: []string{"redis-server.service", "redis.service"}, processes: []string{"redis-server"}, ports: []int{6379}},
+	{signature: "mysql", units: []string{"mysql.service", "mariadb.service"}, processes: []string{"mysqld"}, ports: []int{3306}},
+	{signature: "docker", units: []string{"docker.service"}, processes: []string{"dockerd", "containerd"}, ports: []int{2375, 2376}},
+}
+
+// plannedCheck is one health check about to run, or to reuse from the last
+// time it ran, with the interval it repeats on. An implicit check — the TCP
+// probe this package adds for a listening port — has no configured interval and
+// runs every report.
+type plannedCheck struct {
+	check    probe.Check
+	interval time.Duration
+}
+
+// canonicalLoopback is the loopback addresses a service the host exposes may
+// listen on. Any other loopback address names the host's container sandbox:
+// Docker's embedded DNS resolver listens on 127.0.0.11 inside every container,
+// holding a TCP socket at an ephemeral port as well as its UDP one, and that
+// socket is not a service. The backend's topology ports leave it out for the
+// same reason.
+var canonicalLoopback = [...]netip.Addr{
+	netip.MustParseAddr("127.0.0.1"),
+	netip.MustParseAddr("::1"),
+}
+
+// isSandboxListener reports whether a listening socket belongs to the host's
+// container sandbox rather than to a service the host exposes.
+//
+// Service inference skips these sockets the same way the backend's service
+// discovery does, so the agent's detections and the backend's agree: folded
+// into a service they would become a generic row whose implicit tcp check reads
+// down. An address that cannot be parsed is kept, because it is a socket the
+// host reported and may not be loopback at all.
+func isSandboxListener(port ListeningPort) bool {
+	// The same normalisation the backend applies: a prefix length or a zone id
+	// is not part of the address that decides loopback membership.
+	text := strings.TrimSpace(port.Address)
+	text, _, _ = strings.Cut(text, "/")
+	text, _, _ = strings.Cut(text, "%")
+	if text == "" {
+		return false
+	}
+	addr, err := netip.ParseAddr(text)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsLoopback() {
+		return false
+	}
+	return addr != canonicalLoopback[0] && addr != canonicalLoopback[1]
+}
+
+// discoveredService is one service while inferServices assembles it: the row it
+// will report, the checks that belong to it, and the identity facts used to
+// decide which configured check references it.
+type discoveredService struct {
+	signature string
+	unit      string
+	state     string
+	ports     []int
+	planned   []plannedCheck
+}
+
+// inferServices describes the services the host was seen running, from the
+// inventory already collected and one batched round of health probes.
+//
+// For each catalogue row it records what matched — a systemd unit, a running
+// process, a listening port — the ports attributable to it, and the results of
+// the probes that ran against it. A configured check may reference a catalogue
+// row nothing matched on this host; that row is reported with state "unknown"
+// and the check's result, because a check that watches a stopped service is
+// exactly how an operator finds out it stopped. Everything nothing referenced
+// lands in one "generic" row.
+//
+// There is exactly one generic row per host, not one per unmatched port,
+// because the backend's services table is keyed on (host_id, signature, unit)
+// and could only hold one generic row per host anyway (plan 0.7.2). A socket
+// bound to a loopback address other than 127.0.0.1 or ::1 is Docker's embedded
+// resolver on the host's sandbox rather than a service, so it takes no part in
+// the attribution or the generic row — the same exclusion the backend's
+// service discovery applies.
+//
+// The checks run as one batched probe.Run call, capped at maxReportChecks; a
+// check with an interval_seconds of its own runs on that cadence and reports
+// its last result in between, so the service's check list stays complete on
+// every report while the host is probed only as often as configured.
+func (c *Collector) inferServices(ctx context.Context, inv *Inventory) []Service {
+	units := make(map[string]Unit, len(inv.Units))
+	for _, unit := range inv.Units {
+		units[unit.Name] = unit
+	}
+	running := make(map[string]struct{}, len(inv.Processes))
+	for _, proc := range inv.Processes {
+		if proc.Name != "" {
+			running[proc.Name] = struct{}{}
+		}
+	}
+
+	// Docker's embedded resolver binds a non-canonical loopback address
+	// (127.0.0.11) inside every container: that is the host's sandbox, not a
+	// service, so its sockets take no part in the catalogue attribution or the
+	// generic row below.
+	listening := make([]ListeningPort, 0, len(inv.ListeningPorts))
+	for _, port := range inv.ListeningPorts {
+		if !isSandboxListener(port) {
+			listening = append(listening, port)
+		}
+	}
+
+	// Each listening socket is attributed to at most one catalogue row: by the
+	// port it listens on or by the process that owns it. Walking the catalogue
+	// in order makes the attribution deterministic when two rows could claim
+	// the same socket.
+	assignment := make([]int, len(listening))
+	for i := range assignment {
+		assignment[i] = -1
+	}
+	for index, sig := range serviceCatalogue {
+		for i, port := range listening {
+			if assignment[i] >= 0 {
+				continue
+			}
+			if slices.Contains(sig.ports, int(port.Port)) || slices.Contains(sig.processes, port.ProcessName) {
+				assignment[i] = index
+			}
+		}
+	}
+
+	drafts := make([]*discoveredService, len(serviceCatalogue))
+	for index, sig := range serviceCatalogue {
+		draft := &discoveredService{signature: sig.signature, ports: []int{}}
+
+		matchedUnit, hasUnit := Unit{}, false
+		for _, name := range sig.units {
+			if unit, ok := units[name]; ok {
+				matchedUnit, hasUnit = unit, true
+				break
+			}
+		}
+		processMatched := false
+		for _, name := range sig.processes {
+			if _, ok := running[name]; ok {
+				processMatched = true
+				break
+			}
+		}
+		portMatched := false
+		for i, port := range listening {
+			if assignment[i] == index {
+				draft.ports = append(draft.ports, int(port.Port))
+				portMatched = true
+			}
+		}
+		draft.ports = sortedUniqueInts(draft.ports)
+		if !hasUnit && !processMatched && !portMatched {
+			// Nothing on this host matched the row. It is created only if a
+			// configured check names it (see below).
+			continue
+		}
+
+		if hasUnit {
+			// A unit name is only reported for a host that has systemd: on a
+			// host without it the inventory holds no units and the match cannot
+			// happen, so an empty unit is never a fabricated one.
+			if inv.Systemd {
+				draft.unit = matchedUnit.Name
+			}
+			draft.state = matchedUnit.ActiveState
+			if draft.state == "" {
+				draft.state = statusUnknown
+			}
+		} else {
+			// Matched by a running process or an open listening port: the host
+			// is running it, whatever a unit state would have said.
+			draft.state = "active"
+		}
+		drafts[index] = draft
+	}
+
+	genericPorts := []int{}
+	for i, port := range listening {
+		if assignment[i] < 0 {
+			genericPorts = append(genericPorts, int(port.Port))
+		}
+	}
+	genericPorts = sortedUniqueInts(genericPorts)
+
+	var generic *discoveredService
+	ensureGeneric := func() *discoveredService {
+		if generic == nil {
+			generic = &discoveredService{signature: serviceSignatureGeneric, ports: genericPorts}
+			generic.state = "active"
+			if len(genericPorts) == 0 {
+				// Its only evidence is a configured check that named no
+				// discovered service.
+				generic.state = statusUnknown
+			}
+		}
+		return generic
+	}
+	ensureCatalogue := func(index int) *discoveredService {
+		if drafts[index] == nil {
+			sig := serviceCatalogue[index]
+			drafts[index] = &discoveredService{
+				signature: sig.signature,
+				state:     statusUnknown,
+				ports:     []int{},
+			}
+		}
+		return drafts[index]
+	}
+	if len(genericPorts) > 0 {
+		// A listening port no signature accounts for is a service the host
+		// runs, so the generic row exists whether or not a configured check
+		// names it.
+		ensureGeneric()
+	}
+
+	// Attach each configured check to the service it references: a process
+	// check by the process name it watches, a tcp or http check by the port it
+	// dials — first against the services actually found, then against the
+	// catalogue's own port list, and finally to the generic row.
+	for _, configured := range c.serviceChecks {
+		var target *discoveredService
+		switch configured.Kind {
+		case probe.KindProcess:
+			for index, sig := range serviceCatalogue {
+				if slices.Contains(sig.processes, configured.Target) {
+					target = ensureCatalogue(index)
+					break
+				}
+			}
+		case probe.KindTCP, probe.KindHTTP:
+			if configured.Port > 0 {
+				for _, draft := range drafts {
+					if draft != nil && slices.Contains(draft.ports, configured.Port) {
+						target = draft
+						break
+					}
+				}
+				if target == nil {
+					for index, sig := range serviceCatalogue {
+						if slices.Contains(sig.ports, configured.Port) {
+							target = ensureCatalogue(index)
+							break
+						}
+					}
+				}
+			}
+		}
+		if target == nil {
+			target = ensureGeneric()
+		}
+		target.planned = append(target.planned, plannedCheck{
+			check:    toProbeCheck(configured),
+			interval: time.Duration(configured.IntervalSeconds) * time.Second,
+		})
+	}
+
+	// Collect the ordered rows: catalogue order first, generic last, so the
+	// probe budget below is spent on the named services before the generic row.
+	ordered := make([]*discoveredService, 0, len(serviceCatalogue)+1)
+	for _, draft := range drafts {
+		if draft != nil {
+			ordered = append(ordered, draft)
+		}
+	}
+	if generic != nil {
+		ordered = append(ordered, generic)
+	}
+
+	// Add the implicit per-port TCP check for every listening port no
+	// configured check already dials. The check dials the loopback address:
+	// the port is on this host, and nothing leaves the machine.
+	for _, draft := range ordered {
+		dialled := make(map[int]struct{}, len(draft.planned))
+		for _, planned := range draft.planned {
+			if planned.check.Port > 0 && (planned.check.Kind == probe.KindTCP || planned.check.Kind == probe.KindHTTP) {
+				dialled[planned.check.Port] = struct{}{}
+			}
+		}
+		for _, port := range draft.ports {
+			if _, already := dialled[port]; already {
+				continue
+			}
+			draft.planned = append(draft.planned, plannedCheck{check: probe.Check{
+				Name:   "tcp:" + strconv.Itoa(port),
+				Kind:   probe.KindTCP,
+				Target: probeTargetLoopback,
+				Port:   port,
+			}})
+		}
+	}
+
+	results := make([][]ServiceCheckResult, len(ordered))
+	for i := range results {
+		results[i] = []ServiceCheckResult{}
+	}
+	now := c.now()
+	runs := c.snapshotCheckRuns()
+
+	// pending remembers where a probed check's result goes, so results are
+	// matched to checks by position — probe.Run returns one result per check in
+	// input order — rather than by name, which two checks could share.
+	type pendingSlot struct {
+		draft int
+		pos   int
+		name  string
+		key   string
+	}
+	batch := make([]probe.Check, 0, maxReportChecks)
+	pending := make([]pendingSlot, 0, maxReportChecks)
+	for index, draft := range ordered {
+		out := make([]ServiceCheckResult, 0, len(draft.planned))
+		for _, planned := range draft.planned {
+			key := checkKey(planned.check)
+			if last, seen := runs[key]; seen && planned.interval > 0 && now.Sub(last.at) < planned.interval {
+				out = append(out, last.result)
+				continue
+			}
+			if len(batch) >= maxReportChecks {
+				// The report's probe budget is spent: the check is reported as
+				// unknown, so the service still lists every check configured for
+				// it without the host being probed past the ceiling.
+				out = append(out, ServiceCheckResult{Name: planned.check.Name, Status: statusUnknown})
+				continue
+			}
+			pending = append(pending, pendingSlot{draft: index, pos: len(out), name: planned.check.Name, key: key})
+			batch = append(batch, planned.check)
+			out = append(out, ServiceCheckResult{})
+		}
+		results[index] = out
+	}
+
+	if len(batch) > 0 {
+		probeFn := c.probe
+		if probeFn == nil {
+			probeFn = probe.Run
+		}
+		probed := probeFn(ctx, batch)
+		updated := maps.Clone(runs)
+		for i, slot := range pending {
+			if i >= len(probed) {
+				break
+			}
+			result := probed[i]
+			name := result.Name
+			if name == "" {
+				name = slot.name
+			}
+			status := result.Status
+			if status == "" {
+				// probe.Run never returns an empty status; a substituted probe
+				// that did is reported down rather than as a zero-value ok.
+				status = probe.StatusDown
+			}
+			entry := ServiceCheckResult{
+				Name:      name,
+				Status:    status,
+				LatencyMS: result.LatencyMS,
+				Detail:    result.Detail,
+			}
+			results[slot.draft][slot.pos] = entry
+			updated[slot.key] = checkRun{at: now, result: entry}
+		}
+		c.storeCheckRuns(updated)
+	}
+
+	services := make([]Service, 0, len(ordered))
+	for index, draft := range ordered {
+		checks := results[index]
+		if checks == nil {
+			checks = []ServiceCheckResult{}
+		}
+		ports := draft.ports
+		if ports == nil {
+			ports = []int{}
+		}
+		services = append(services, Service{
+			Signature: draft.signature,
+			Unit:      draft.unit,
+			State:     draft.state,
+			Ports:     ports,
+			Checks:    checks,
+		})
+	}
+	return services
+}
+
+// toProbeCheck converts one configured service check into the probe the agent
+// runs. The name is the check's configured name, falling back to its id so a
+// result is never anonymous in the UI — the same fallback probe.Run applies.
+func toProbeCheck(configured config.ServiceCheck) probe.Check {
+	name := configured.Name
+	if name == "" {
+		name = configured.ID
+	}
+	return probe.Check{
+		ID:     configured.ID,
+		Name:   name,
+		Kind:   configured.Kind,
+		Target: configured.Target,
+		Port:   configured.Port,
+		Path:   configured.Path,
+	}
+}
+
+// checkKey identifies a check across reports so its last run can be
+// remembered. It is built from the check's identity fields and not its display
+// name, because two checks may share a name while dialling different ports.
+func checkKey(check probe.Check) string {
+	return check.Kind + "|" + check.Target + "|" + strconv.Itoa(check.Port) + "|" + check.Path
+}
+
+// snapshotCheckRuns copies the remembered check results under the collector's
+// mutex, so the probe batch can be planned without holding the lock across the
+// network calls it makes.
+func (c *Collector) snapshotCheckRuns() map[string]checkRun {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	runs := make(map[string]checkRun, len(c.checkRuns))
+	for key, run := range c.checkRuns {
+		runs[key] = run
+	}
+	return runs
+}
+
+// storeCheckRuns replaces the remembered check results, under the same mutex.
+// The map is replaced whole rather than merged: the caller's map was copied
+// from this one and is the newer truth.
+func (c *Collector) storeCheckRuns(runs map[string]checkRun) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.checkRuns = runs
+}
+
+// sortedUniqueInts returns the distinct values ascending, and an empty slice
+// rather than nil for an empty input, so a service's ports field is [] and
+// never null.
+func sortedUniqueInts(values []int) []int {
+	if len(values) == 0 {
+		return []int{}
+	}
+	out := slices.Clone(values)
+	slices.Sort(out)
+	return slices.Compact(out)
+}

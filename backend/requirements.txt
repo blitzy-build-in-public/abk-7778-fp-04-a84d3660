@@ -1,0 +1,32 @@
+# Fleetview control plane - runtime dependencies (Python 3.12).
+# Fully pinned: these exact versions are the lock. The image installs with
+#   pip install --no-cache-dir -r requirements.txt
+# Test and lint tooling lives in requirements-dev.txt and is not installed here.
+
+# Web runtime
+fastapi==0.168.4
+starlette==1.11.2  # imported directly by app/api/deps.py and app/agent_hub/registry.py; fastapi only requires >=1.6.0
+uvicorn[standard]==0.58.0  # the standard extra provides uvloop and httptools
+websockets==17.4
+pydantic==2.14.4
+pydantic-settings==2.16.4
+
+# Persistence
+sqlalchemy[asyncio]==2.1.10  # greenlet is optional in 2.1; the asyncio extra supplies it
+asyncpg==0.32.0
+alembic==1.20.1
+
+# Time series
+influxdb-client[async]==1.50.0  # the async extra supplies aiohttp and aiocsv for InfluxDBClientAsync
+
+# Security
+PyJWT==2.15.1
+argon2-cffi==25.1.0
+
+# Notifications
+httpx==0.29.0
+aiosmtplib==5.1.3
+
+# Validation
+python-multipart==0.0.37  # FastAPI parses form bodies through it; nothing imports it directly
+email-validator==2.4.0  # EmailStr raises at schema import without it

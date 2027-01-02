@@ -1,0 +1,26 @@
+/*
+ * LogsTab.css — the placeholder tone of the host logs tab's stored-lines search.
+ *
+ * Why this file exists: the design layer's placeholder colour cannot be set from
+ * a style object. `TextInput` paints its own text with inline styles and an
+ * inline style cannot reach a `::placeholder` pseudo-element, so without a rule
+ * the browser's default `#757575` rendered — about 4.4:1 on the
+ * `--fv-color-control` fill, below the 4.5:1 floor the design record sets and
+ * not a theme token at all (AAP 0.6.3, 0.6.5).
+ *
+ * Every value is a reference to a custom property of `styles/tokens.css`; no
+ * colour, spacing, radius, shadow or font literal is written here. The tone is
+ * `--fv-color-text-muted`, the token the design layer gives secondary labels and
+ * the one the empty and loading state messages already use, which measures 7.87:1
+ * on the control fill (AAP 0.6.3, `theme.ts`). `opacity: 1` is a declaration
+ * rather than a design value: Firefox dims a placeholder by default, which would
+ * pull the token's contrast below where the design record sets it.
+ *
+ * The class is scoped to this tab's search input (`features/host/LogsTab.tsx`)
+ * instead of restated globally, so no other screen's placeholder moves while
+ * `styles/tokens.css` stays the design layer's own file.
+ */
+.fv-logs-search-input::placeholder {
+  color: var(--fv-color-text-muted);
+  opacity: 1;
+}
